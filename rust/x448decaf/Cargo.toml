@@ -1,0 +1,19 @@
+[package]
+name = "x448decaf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "X448-Decaf (x448decaf-v1) prime-order Elliptic Curve Diffie-Hellman key exchange over RFC 9496 Decaf448 and SHAKE256"
+keywords = ["cryptography", "ecdh", "x448", "decaf448", "no-std"]
+categories = ["cryptography", "no-std", "no-std::no-alloc", "embedded"]
+
+[features]
+default = ["std"]
+std = ["decaf448/std"]
+
+[dependencies]
+decaf448 = { version = "0.1.0", path = "../../deps/decaf448/rust/decaf448", default-features = false }
+x448decaf-ffi = { version = "0.1.0", path = "../x448decaf-ffi" }

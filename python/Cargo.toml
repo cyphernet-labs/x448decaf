@@ -1,0 +1,18 @@
+[package]
+name = "x448decaf-py"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85.0"
+authors = ["Dr Maxim Orlovsky <orlovsky@cyphernet.io>"]
+license = "Apache-2.0"
+repository = "https://github.com/cyphernet-labs/x448decaf"
+description = "PyO3 Python extension module for X448-Decaf (x448decaf-v1) prime-order ECDH over Decaf448 and SHAKE256"
+publish = false
+
+[lib]
+name = "_x448decaf"
+crate-type = ["cdylib"]
+
+[dependencies]
+x448decaf = { path = "../rust/x448decaf" }
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py39"] }

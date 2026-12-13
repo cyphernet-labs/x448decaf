@@ -1,0 +1,305 @@
+//! High-level, `no_std`-compatible Rust bindings for **X448-Decaf (`x448decaf-v1`)** —
+//! a minimal, prime-order, cofactor-free Elliptic Curve Diffie-Hellman (ECDH)
+//! key exchange library built directly on RFC 9496 **Decaf448** ([`decaf448`])
+//! and **SHAKE256**.
+//!
+//! Backed by the auditable, freestanding Zig implementation in `libx448decaf`
+//! via [`x448decaf_ffi`], reusing [`decaf448::SecretKey`], [`decaf448::PublicKey`],
+//! and [`decaf448::Tweak`] directly so `libdecaf448.a` and `libx448decaf.a` link
+//! together with zero duplicate key types and zero symbol collisions.
+//!
+//! # Protocol Summary (`x448decaf-v1`)
+//!
+//! Given a validated secret key `sk` in `[1, l - 1]`, a peer public key `peer_pk != I`,
+//! an optional `context`, and a requested output length `out_len >= 1`:
+//! 1. Derive local public key `pk_self = sk * G` and compute constant-time `S = sk * peer_pk`
+//!    (rejecting `S == I`).
+//! 2. Sort `(pk_self, peer_pk)` lexicographically by unsigned byte order into `(pk_lo, pk_hi)`
+//!    so peers share a single role-free API.
+//! 3. Squeeze `out_len` bytes from SHAKE256 over the injective framing:
+//!    `"x448decaf-v1" || S.encode() || pk_lo || pk_hi || u64_le(out_len) || u64_le(context.len()) || context`.
+//!
+//! Raw 56-byte shared curve points are never exposed. Distinct output lengths
+//! produce cryptographically independent streams (never prefixes of one another).
+//!
+//! # Security & Embedded Notes
+//!
+//! - **Constant-time secret arithmetic**: Scalar multiplication runs in constant time via
+//!   `decaf448`, public-key ordering is branchless, and [`SharedKey`] compares in constant time.
+//! - **Memory hygiene scope**: [`SharedKey`], [`KeyPair`] (via [`SecretKey`]), the stack-staged
+//!   FFI secret key copy, and `exchange`'s internal `SharedKey` buffer on error are explicitly
+//!   wiped via volatile writes (`x448decaf_zeroize`). Caller-provided [`derive_key`] output
+//!   buffers are left unmodified on error. `x448decaf`-owned temporaries inside `libx448decaf`
+//!   (`Scalar`, reused `Element` buffers, raw `S.encode()`, and the full `Shake256` struct) are
+//!   also wiped.
+//!   Compiler ABI parameter copies and popped internal callee frames inside `decaf448` and
+//!   Zig's `std.crypto` SHAKE256/Keccak implementation cannot be guaranteed wiped.
+//! - **`#![no_std]` & zero heap allocation**: Compiles with `--no-default-features` without
+//!   `std` or `alloc`.
+//! - **Embedded stack usage (ARM Cortex-M4, `thumb-freestanding-none`)**: Measured full-call-chain
+//!   peak stack depth in `libx448decaf.a` is ~4.53 KiB (`4640 B`, `ReleaseSmall`) and ~4.93 KiB
+//!   (`5052 B`, `ReleaseFast`), governed by upstream `decaf448`'s `Element.decode`/`Element.encode`
+//!   (`4080 B` / `4492 B`) plus `560 B` of `x448decaf`-owned overhead (above a 4 KiB budget unless
+//!   upstream `decaf448` is reduced).
+//!
+//! # Example
+//!
+//! ```
+//! use x448decaf::{KeyPair, Tweak, exchange};
+//!
+//! let mut seed_a = [0u8; 112];
+//! seed_a[0] = 7;
+//! let mut seed_b = [0u8; 112];
+//! seed_b[0] = 11;
+//!
+//! let alice = KeyPair::from_bytes_wide(&seed_a)?;
+//! let bob = KeyPair::from_bytes_wide(&seed_b)?;
+//!
+//! let shared_ab = alice.exchange(bob.public_key(), b"session-v1")?;
+//! let shared_ba = exchange(bob.secret_key(), alice.public_key(), b"session-v1")?;
+//! assert_eq!(shared_ab, shared_ba);
+//!
+//! // Homomorphic additive key tweaking interoperability:
+//! let tweak = Tweak::from_bytes_wide(&[0x42u8; 112]);
+//! let alice_tweaked = alice.tweak_add(&tweak)?;
+//! let alice_pk_tweaked = alice.public_key().tweak_add(&tweak)?;
+//! assert_eq!(
+//!     alice_tweaked.exchange(bob.public_key(), b"tweaked")?,
+//!     bob.exchange(&alice_pk_tweaked, b"tweaked")?,
+//! );
+//! # Ok::<(), x448decaf::Error>(())
+//! ```
+
+#![no_std]
+#![deny(missing_docs, unsafe_op_in_unsafe_fn)]
+
+#[cfg(feature = "std")]
+extern crate std;
+
+pub use decaf448::{self, PublicKey, SecretKey, Tweak};
+pub use x448decaf_ffi as ffi;
+
+mod ct;
+mod error;
+mod keypair;
+
+pub use crate::error::{Error, Result};
+pub use crate::keypair::{KeyPair, SharedKey};
+
+use core::ffi::c_int;
+use core::ptr;
+
+/// Domain separation tag absorbed as the prefix of every `x448decaf-v1` transcript.
+pub const DOMAIN_TAG: &str = "x448decaf-v1";
+
+/// Default derived shared key length in bytes (`32` bytes / 256 bits).
+pub const SHARED_KEY_LEN: usize = ffi::X448DECAF_SHARED_KEY_LEN;
+
+/// Securely overwrites all bytes in `buf` with zeros using a compiler-barriered
+/// wipe (`x448decaf_zeroize`) resistant to dead-store elimination.
+///
+/// Useful for wiping caller-owned buffers filled by [`derive_key`] or copied
+/// via [`SharedKey::to_bytes`]. Safe no-op on empty slices.
+#[inline]
+pub fn zeroize(buf: &mut [u8]) {
+    ct::zeroize(buf);
+}
+
+#[inline]
+fn context_ptr_len(context: &[u8]) -> (*const u8, usize) {
+    if context.is_empty() {
+        (ptr::null(), 0)
+    } else {
+        (context.as_ptr(), context.len())
+    }
+}
+
+#[inline]
+fn status_to_result(rc: c_int) -> Result<()> {
+    match rc {
+        ffi::X448DECAF_OK => Ok(()),
+        ffi::X448DECAF_ERR_INVALID_SECRET_KEY => Err(Error::InvalidSecretKey),
+        ffi::X448DECAF_ERR_INVALID_PUBLIC_KEY => Err(Error::InvalidPublicKey),
+        ffi::X448DECAF_ERR_INVALID_OUTPUT_LEN => Err(Error::InvalidOutputLength),
+        ffi::X448DECAF_ERR_IDENTITY_SECRET => Err(Error::IdentitySharedSecret),
+        _ => {
+            debug_assert!(false, "unexpected x448decaf FFI status code: {rc}");
+            Err(Error::IdentitySharedSecret)
+        }
+    }
+}
+
+fn exchange_raw(
+    sk_bytes: &[u8; ffi::DECAF448_SCALAR_LEN],
+    pk_bytes: &[u8; ffi::DECAF448_PUBKEY_LEN],
+    context: &[u8],
+) -> Result<SharedKey> {
+    let mut raw_sk = ct::StackSeckey::zeroed();
+    raw_sk.copy_from_bytes(sk_bytes);
+    let raw_pk = ffi::decaf448_pubkey_t { bytes: *pk_bytes };
+    let (ctx_ptr, ctx_len) = context_ptr_len(context);
+    let mut out = SharedKey::zeroed();
+
+    // SAFETY: `out.0`, `raw_sk`, and `raw_pk` are valid initialized `#[repr(C)]`
+    // structs; `ctx_ptr` is either valid for `ctx_len` readable bytes or null
+    // when `ctx_len == 0`.
+    let rc =
+        unsafe { ffi::x448decaf_exchange(&mut out.0, raw_sk.as_ptr(), &raw_pk, ctx_ptr, ctx_len) };
+    drop(raw_sk);
+
+    // If `status_to_result` returns `Err`, `out` is dropped immediately and
+    // `SharedKey::drop` wipes `out.0.bytes` via `x448decaf_zeroize`.
+    status_to_result(rc)?;
+    Ok(out)
+}
+
+fn derive_key_raw(
+    sk_bytes: &[u8; ffi::DECAF448_SCALAR_LEN],
+    pk_bytes: &[u8; ffi::DECAF448_PUBKEY_LEN],
+    context: &[u8],
+    out: &mut [u8],
+) -> Result<()> {
+    if out.is_empty() {
+        return Err(Error::InvalidOutputLength);
+    }
+
+    let mut raw_sk = ct::StackSeckey::zeroed();
+    raw_sk.copy_from_bytes(sk_bytes);
+    let raw_pk = ffi::decaf448_pubkey_t { bytes: *pk_bytes };
+    let (ctx_ptr, ctx_len) = context_ptr_len(context);
+
+    // SAFETY: `out.as_mut_ptr()` is valid for `out.len()` writable bytes;
+    // `raw_sk` and `raw_pk` are valid initialized `#[repr(C)]` structs;
+    // `ctx_ptr` is either valid for `ctx_len` readable bytes or null when `ctx_len == 0`.
+    let rc = unsafe {
+        ffi::x448decaf_derive_key(
+            out.as_mut_ptr(),
+            out.len(),
+            raw_sk.as_ptr(),
+            &raw_pk,
+            ctx_ptr,
+            ctx_len,
+        )
+    };
+    drop(raw_sk);
+
+    status_to_result(rc)
+}
+
+/// Performs a symmetric `x448decaf-v1` key exchange and returns a 32-byte [`SharedKey`].
+///
+/// Always derives `pk_self = sk * G` internally so both public keys are authentically
+/// bound into the SHAKE256 transcript. The stack-staged FFI secret key copy is wiped
+/// immediately after the FFI call, and the stack output buffer is wiped on error.
+pub fn exchange(sk: &SecretKey, peer_pk: &PublicKey, context: &[u8]) -> Result<SharedKey> {
+    exchange_raw(sk.as_bytes(), peer_pk.as_bytes(), context)
+}
+
+/// Performs a symmetric `x448decaf-v1` key exchange and fills `out` (`out.len() >= 1`)
+/// with domain-separated SHAKE256 key material.
+///
+/// Distinct `out.len()` values are bound into the transcript via `u64_le(out.len())`
+/// and produce cryptographically independent streams (never prefixes of one another).
+///
+/// Returns [`Error::InvalidOutputLength`] if `out.is_empty()`. If the underlying FFI
+/// call fails on a non-empty buffer, `out` is left unmodified.
+/// Callers should wipe `out` via [`zeroize`] once the derived key material is no longer needed.
+pub fn derive_key(
+    sk: &SecretKey,
+    peer_pk: &PublicKey,
+    context: &[u8],
+    out: &mut [u8],
+) -> Result<()> {
+    derive_key_raw(sk.as_bytes(), peer_pk.as_bytes(), context, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::MaybeUninit;
+    use core::ptr;
+
+    #[test]
+    fn raw_ffi_error_mapping_leaves_output_untouched() {
+        let mut sk2 = [0u8; 56];
+        sk2[0] = 2;
+        let sk3 = SecretKey::from_bytes({
+            let mut b = [0u8; 56];
+            b[0] = 3;
+            b
+        })
+        .unwrap();
+        let pk3 = *sk3.public_key().as_bytes();
+
+        // Zero output length -> InvalidOutputLength.
+        assert_eq!(
+            derive_key_raw(&sk2, &pk3, b"ctx", &mut []),
+            Err(Error::InvalidOutputLength)
+        );
+
+        // Invalid secret key -> InvalidSecretKey and `out` remains untouched.
+        let zero_sk = [0u8; 56];
+        assert_eq!(
+            exchange_raw(&zero_sk, &pk3, b"ctx"),
+            Err(Error::InvalidSecretKey)
+        );
+        let mut out = [0xA5u8; 48];
+        assert_eq!(
+            derive_key_raw(&zero_sk, &pk3, b"ctx", &mut out),
+            Err(Error::InvalidSecretKey)
+        );
+        assert_eq!(out, [0xA5u8; 48]);
+
+        // Invalid public key (identity) -> InvalidPublicKey and `out` remains untouched.
+        let identity_pk = [0u8; 56];
+        assert_eq!(
+            exchange_raw(&sk2, &identity_pk, b"ctx"),
+            Err(Error::InvalidPublicKey)
+        );
+        let mut out = [0x5Au8; 32];
+        assert_eq!(
+            derive_key_raw(&sk2, &identity_pk, b"ctx", &mut out),
+            Err(Error::InvalidPublicKey)
+        );
+        assert_eq!(out, [0x5Au8; 32]);
+    }
+
+    #[test]
+    fn stack_seckey_drop_wipes_bytes() {
+        let mut secret = [0u8; 56];
+        for (i, b) in secret.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(13);
+        }
+
+        let mut slot = MaybeUninit::new(ct::StackSeckey::zeroed());
+        unsafe {
+            slot.assume_init_mut().copy_from_bytes(&secret);
+            ptr::drop_in_place(slot.as_mut_ptr());
+            let base = slot.as_ptr().cast::<u8>();
+            for i in 0..core::mem::size_of::<ct::StackSeckey>() {
+                assert_eq!(ptr::read_volatile(base.add(i)), 0u8);
+            }
+        }
+    }
+
+    #[test]
+    fn status_code_mapping_covers_all_variants() {
+        assert_eq!(status_to_result(ffi::X448DECAF_OK), Ok(()));
+        assert_eq!(
+            status_to_result(ffi::X448DECAF_ERR_INVALID_SECRET_KEY),
+            Err(Error::InvalidSecretKey)
+        );
+        assert_eq!(
+            status_to_result(ffi::X448DECAF_ERR_INVALID_PUBLIC_KEY),
+            Err(Error::InvalidPublicKey)
+        );
+        assert_eq!(
+            status_to_result(ffi::X448DECAF_ERR_INVALID_OUTPUT_LEN),
+            Err(Error::InvalidOutputLength)
+        );
+        assert_eq!(
+            status_to_result(ffi::X448DECAF_ERR_IDENTITY_SECRET),
+            Err(Error::IdentitySharedSecret)
+        );
+    }
+}
