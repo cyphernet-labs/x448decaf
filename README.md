@@ -155,6 +155,9 @@ zig build bench -Doptimize=ReleaseFast
 # Verify freestanding ARM Cortex-M4 cross-compilation (zero libc)
 zig build check-embedded -Doptimize=ReleaseFast
 zig build check-embedded -Doptimize=ReleaseSmall
+
+# Trace-check constant-time execution under QEMU across 18 bare-metal configs
+zig build ct-check
 ```
 
 Usage in Zig (reusing `decaf448` key types and additive tweaking):
@@ -347,8 +350,9 @@ Measured on `aarch64-macos` (`zig build bench -Doptimize=ReleaseFast`, 7 trials 
 
 ### Constant-Time Execution
 
-- Secret scalar multiplication (`S = x * Q`, `pk_self = x * G`) executes in constant time with respect to secret scalars via `decaf448` `v0.2.0`'s division-free, branch-free signed 4-bit fixed-window arithmetic with unconditional linear table scans across all 8 entries (`ctMask` / `ctBarrierU32` volatile barriers, zero secret-dependent branches or secret-indexed memory lookups, verified across 18 bare-metal QEMU instruction/memory trace configurations via `zig build ct-check` in `deps/decaf448`).
-- Public-key transcript ordering (`orderPublicKeys`) runs branchlessly across all 56 bytes using a volatile-barriered mask.
+- Every secret-dependent operation in both the pure-Zig `x448decaf` module and the `libx448decaf` C ABI is empirically trace-checked across **18 bare-metal QEMU target / CPU / optimization configurations** (`thumb-cortex_m4`, `aarch64`, `x86_64`, `riscv64` × `Debug`, `ReleaseSafe`, `ReleaseSmall`, `ReleaseFast`) via [`zig build ct-check`](tools/ct-trace/README.md), requiring a single invariant instruction-address trace and memory-address trace across 16 edge and pseudorandom secrets.
+- Secret scalar multiplication (`S = x * Q`, `pk_self = x * G`) executes in constant time with respect to secret scalars via `decaf448` `v0.2.0`'s division-free, branch-free signed 4-bit fixed-window arithmetic with unconditional linear table scans across all 8 entries (`ctMask` / `ctBarrierU32` volatile barriers, zero secret-dependent branches or secret-indexed memory lookups).
+- Public-key transcript ordering (`orderPublicKeys`), cached `KeyPair.public_key` verification (`ctEql56`), and canonical identity detection (`ctIsZero56`) operate branchlessly across all 14 `u32` words (`56` bytes) through `ctBarrierU32` volatile barriers.
 - Rust and Python `SharedKey` equality comparisons run in constant time.
 - Zig and C test suites include `std.crypto.timing_safe.classify` / `declassify` taint tests compatible with Valgrind (`-fvalgrind`) on Valgrind-supported hosts.
 - Validation of untrusted inputs (non-canonical secret keys, invalid/identity peer public keys, zero output lengths) returns early on invalid inputs; validity is part of the API contract.
@@ -367,8 +371,8 @@ Measured on `aarch64-macos` (`zig build bench -Doptimize=ReleaseFast`, 7 trials 
 ### Embedded Stack Usage & Freestanding Requirements (ARM Cortex-M4)
 
 - **Zero `libc`, zero heap, zero `u128`**: `libx448decaf.a` compiles for `thumb-freestanding-none` (`-mcpu cortex_m4`) with zero `libc`, zero OS syscalls, zero dynamic allocation, and zero `u128` software-emulation helpers (requiring only standard compiler-rt/libgcc `memcpy`/`memset`, plus 64-bit shift helpers such as `__ashldi3`/`__lshrdi3` in `ReleaseSmall`).
-- **Measured ARM Cortex-M4 peak stack depth**: Full-call-chain worst-case stack usage for `x448decaf_exchange` and `x448decaf_derive_key` is **`10,884 B` (~10.63 KiB) in `ReleaseFast`** and **`15,928 B` (~15.55 KiB) in `ReleaseSmall`** (`0–8 B` for `x448decaf_zeroize`).
-- **Call-chain breakdown**: Peak stack depth is governed by upstream `decaf448` `v0.2.0`'s signed 4-bit fixed-window `Element.scalarMul` (8-entry `CachedPoint` stack table), which consumes **`10,108 B`** (`ReleaseFast`) / **`15,152 B`** (`ReleaseSmall`). `x448decaf` reuses a single `Element` slot and isolates `Element.decode`, `Element.encode`, `Element.scalarMul`, `Element.scalarMulBase`, and the SHAKE256 KDF phase into separate `@call(.never_inline, ...)` sibling frames, adding **`776 B`** above `decaf448`'s `scalarMul` baseline. Cortex-M4 firmware integrators should budget at least **12 KiB** (`ReleaseFast`) or **17 KiB** (`ReleaseSmall`) of stack (including caller and interrupt frame headroom).
+- **Measured ARM Cortex-M4 peak stack depth**: Full-call-chain worst-case stack usage for `x448decaf_exchange` and `x448decaf_derive_key` is **`10,968 B` (~10.71 KiB) in `ReleaseFast`** and **`16,012 B` (~15.64 KiB) in `ReleaseSmall`** (`16 B` for `x448decaf_zeroize`).
+- **Call-chain breakdown**: Peak stack depth is governed by upstream `decaf448` `v0.2.0`'s signed 4-bit fixed-window `Element.scalarMul` (8-entry `CachedPoint` stack table), which consumes **`10,108 B`** (`ReleaseFast`) / **`15,152 B`** (`ReleaseSmall`). `x448decaf` isolates `parseSecretKey`, `Element.decode`, `derivePublicKeyBytes`, `deriveWithValidatedInputs`, `Element.scalarMul`, `Element.encode`, and `deriveTranscriptKey` into separate sibling frames, adding **`860 B`** above `decaf448`'s `scalarMul` baseline. Cortex-M4 firmware integrators should budget at least **12 KiB** (`ReleaseFast`) or **17 KiB** (`ReleaseSmall`) of stack (including caller and interrupt frame headroom).
 
 ### Out-of-Scope Threats
 
