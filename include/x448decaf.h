@@ -59,12 +59,12 @@
  *   `Shake256.squeeze`, and the Keccak-f permutation frames). Callers must not
  *   rely on the library to scrub every transient stack copy.
  * - Stack usage (ARM Cortex-M4, `thumb-freestanding-none`): Worst-case
- *   full-call-chain stack depth is ~4.53 KiB (4640 B) in `ReleaseSmall` and
- *   ~4.93 KiB (5052 B) in `ReleaseFast` for `x448decaf_exchange` and
+ *   full-call-chain stack depth is ~10.63 KiB (10884 B) in `ReleaseFast` and
+ *   ~15.55 KiB (15928 B) in `ReleaseSmall` for `x448decaf_exchange` and
  *   `x448decaf_derive_key` (0-8 B for `x448decaf_zeroize`). Peak stack depth
- *   is set by `decaf448`'s `Element.decode`/`Element.encode` (`sqrtRatioM1`,
- *   4080 B in `ReleaseSmall` / 4492 B in `ReleaseFast`); `x448decaf` adds
- *   560 B above that baseline.
+ *   is set by `decaf448` v0.2.0's signed-window `Element.scalarMul` (10108 B
+ *   in `ReleaseFast` / 15152 B in `ReleaseSmall`); `x448decaf` adds 776 B
+ *   above that baseline.
  */
 
 #ifndef X448DECAF_H

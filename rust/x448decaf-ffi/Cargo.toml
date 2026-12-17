@@ -13,4 +13,4 @@ links = "x448decaf"
 build = "build.rs"
 
 [dependencies]
-decaf448-ffi = { version = "0.1.0", path = "../../deps/decaf448/rust/decaf448-ffi" }
+decaf448-ffi = { version = "0.2.0", path = "../../deps/decaf448/rust/decaf448-ffi" }

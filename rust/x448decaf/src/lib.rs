@@ -37,10 +37,9 @@
 //! - **`#![no_std]` & zero heap allocation**: Compiles with `--no-default-features` without
 //!   `std` or `alloc`.
 //! - **Embedded stack usage (ARM Cortex-M4, `thumb-freestanding-none`)**: Measured full-call-chain
-//!   peak stack depth in `libx448decaf.a` is ~4.53 KiB (`4640 B`, `ReleaseSmall`) and ~4.93 KiB
-//!   (`5052 B`, `ReleaseFast`), governed by upstream `decaf448`'s `Element.decode`/`Element.encode`
-//!   (`4080 B` / `4492 B`) plus `560 B` of `x448decaf`-owned overhead (above a 4 KiB budget unless
-//!   upstream `decaf448` is reduced).
+//!   peak stack depth in `libx448decaf.a` is ~10.63 KiB (`10884 B`, `ReleaseFast`) and ~15.55 KiB
+//!   (`15928 B`, `ReleaseSmall`), governed by upstream `decaf448` `v0.2.0`'s signed-window
+//!   `Element.scalarMul` (`10108 B` / `15152 B`) plus `776 B` of `x448decaf`-owned call frames.
 //!
 //! # Example
 //!

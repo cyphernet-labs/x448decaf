@@ -4,14 +4,14 @@ version = 4
 
 [[package]]
 name = "decaf448"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "decaf448-ffi",
 ]
 
 [[package]]
 name = "decaf448-ffi"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "heck"
@@ -137,7 +137,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "x448decaf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "decaf448",
  "x448decaf-ffi",
@@ -145,14 +145,14 @@ dependencies = [
 
 [[package]]
 name = "x448decaf-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "decaf448-ffi",
 ]
 
 [[package]]
 name = "x448decaf-py"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pyo3",
  "x448decaf",

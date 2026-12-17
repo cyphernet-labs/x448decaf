@@ -15,5 +15,5 @@ default = ["std"]
 std = ["decaf448/std"]
 
 [dependencies]
-decaf448 = { version = "0.1.0", path = "../../deps/decaf448/rust/decaf448", default-features = false }
-x448decaf-ffi = { version = "0.1.0", path = "../x448decaf-ffi" }
+decaf448 = { version = "0.2.0", path = "../../deps/decaf448/rust/decaf448", default-features = false }
+x448decaf-ffi = { version = "0.2.0", path = "../x448decaf-ffi" }

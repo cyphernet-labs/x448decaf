@@ -104,7 +104,7 @@ src/x448.zig ──▶ src/root.zig ──▶ src/c_api.zig (libx448decaf.a, 3 C
 | `src/x448.zig` | 374 | 224 | `x448decaf-v1` ECDH, branchless `orderPublicKeys`, SHAKE256 KDF, `KeyPair`, full-state wiping |
 | `src/root.zig` | 52 | 14 | Pure-Zig public re-exports + `decaf448` key types & `zeroize` (zero C exports) |
 | `src/c_api.zig` | 165 | 80 | 3 `callconv(.c)` exports, ABI layout checks, null & aliasing guards |
-| `include/x448decaf.h` | 163 | 38 | Standalone freestanding C99/C11/C++ header including `"decaf448.h"` |
+| `include/x448decaf.h` | 164 | 38 | Standalone freestanding C99/C11/C++ header including `"decaf448.h"` |
 | **Total (`src/*.zig`)** | **591** | **318** | *(Plus 1,719 lines of inline Zig unit, vector, ABI parity, aliasing, and taint tests)* |
 
 *\*Non-comment, non-blank production source lines (excluding inline `test` sections).*
@@ -117,7 +117,7 @@ src/x448.zig ──▶ src/root.zig ──▶ src/c_api.zig (libx448decaf.a, 3 C
 
 ## Submodule Setup & Toolchains
 
-Clone with submodules initialized (`deps/decaf448` tracks `cyphernet-labs/decaf448.zig` pinned at `fb9713c0`):
+Clone with submodules initialized (`deps/decaf448` tracks `cyphernet-labs/decaf448.zig` `v0.2.0` pinned at `ce0dab7a`):
 
 ```sh
 git clone --recurse-submodules https://github.com/cyphernet-labs/x448decaf.git
@@ -148,6 +148,9 @@ zig build -Doptimize=ReleaseFast
 zig build test
 zig build test -Doptimize=ReleaseSafe
 zig build test -Doptimize=ReleaseFast
+
+# Run native performance benchmarks
+zig build bench -Doptimize=ReleaseFast
 
 # Verify freestanding ARM Cortex-M4 cross-compilation (zero libc)
 zig build check-embedded -Doptimize=ReleaseFast
@@ -324,11 +327,27 @@ cargo check --manifest-path python/Cargo.toml
 
 ---
 
+## Benchmarks (`v0.1.0` vs `v0.2.0`)
+
+Measured on `aarch64-macos` (`zig build bench -Doptimize=ReleaseFast`, 7 trials per operation; see [`bench/README.md`](bench/README.md) for full Zig, Rust, and Python tables):
+
+| Operation | `v0.1.0` Median | `v0.2.0` Median | Speedup | `v0.2.0` Throughput |
+| --- | ---: | ---: | ---: | ---: |
+| `KeyPair.fromSecretKey (56B)` | 524.23 us | **35.47 us** | **14.78x** | 28,191 ops/s |
+| `KeyPair.fromSeedWide (112B)` | 527.77 us | **35.60 us** | **14.82x** | 28,088 ops/s |
+| `KeyPair.tweakAdd (56B)` | 552.69 us | **44.20 us** | **12.50x** | 22,626 ops/s |
+| `exchange (32B, empty ctx)` | 1,094.83 us | **135.13 us** | **8.10x** | 7,400 ops/s |
+| `KeyPair.exchange (32B, 32B ctx)` | 1,090.80 us | **134.94 us** | **8.08x** | 7,411 ops/s |
+| `deriveKey (64B, 32B ctx)` | 1,093.24 us | **137.47 us** | **7.95x** | 7,274 ops/s |
+| `deriveKey (256B, 128B ctx)` | 1,100.35 us | **135.97 us** | **8.09x** | 7,355 ops/s |
+
+---
+
 ## Security Properties, Memory Hygiene & Known Limitations
 
 ### Constant-Time Execution
 
-- Secret scalar multiplication (`S = x * Q`, `pk_self = x * G`) executes in constant time with respect to secret scalars via `decaf448`'s table-free, division-free, branch-free arithmetic.
+- Secret scalar multiplication (`S = x * Q`, `pk_self = x * G`) executes in constant time with respect to secret scalars via `decaf448` `v0.2.0`'s division-free, branch-free signed 4-bit fixed-window arithmetic with unconditional linear table scans across all 8 entries (`ctMask` / `ctBarrierU32` volatile barriers, zero secret-dependent branches or secret-indexed memory lookups, verified across 18 bare-metal QEMU instruction/memory trace configurations via `zig build ct-check` in `deps/decaf448`).
 - Public-key transcript ordering (`orderPublicKeys`) runs branchlessly across all 56 bytes using a volatile-barriered mask.
 - Rust and Python `SharedKey` equality comparisons run in constant time.
 - Zig and C test suites include `std.crypto.timing_safe.classify` / `declassify` taint tests compatible with Valgrind (`-fvalgrind`) on Valgrind-supported hosts.
@@ -348,8 +367,8 @@ cargo check --manifest-path python/Cargo.toml
 ### Embedded Stack Usage & Freestanding Requirements (ARM Cortex-M4)
 
 - **Zero `libc`, zero heap, zero `u128`**: `libx448decaf.a` compiles for `thumb-freestanding-none` (`-mcpu cortex_m4`) with zero `libc`, zero OS syscalls, zero dynamic allocation, and zero `u128` software-emulation helpers (requiring only standard compiler-rt/libgcc `memcpy`/`memset`, plus 64-bit shift helpers such as `__ashldi3`/`__lshrdi3` in `ReleaseSmall`).
-- **Measured ARM Cortex-M4 peak stack depth**: Full-call-chain worst-case stack usage for `x448decaf_exchange` and `x448decaf_derive_key` is **`4,640 B` (~4.53 KiB) in `ReleaseSmall`** and **`5,052 B` (~4.93 KiB) in `ReleaseFast`** (`0–8 B` for `x448decaf_zeroize`).
-- **Why this exceeds 4 KiB**: Peak stack depth is dominated by upstream `decaf448`'s `Element.decode` / `Element.encode` (`sqrtRatioM1`), which alone consumes **`4,080 B`** (`ReleaseSmall`) / **`4,492 B`** (`ReleaseFast`). `x448decaf` reuses a single `Element` slot and isolates the SHAKE256 KDF phase into a separate `@call(.never_inline, ...)` frame, adding **`560 B`** above `decaf448`'s baseline. A strict `< 4 KiB` stack budget is **not** achievable without reducing upstream `decaf448`'s field-inversion/decoding stack footprint; Cortex-M4 firmware integrators should budget at least **5.5–6 KiB** of stack (including caller and interrupt frame headroom).
+- **Measured ARM Cortex-M4 peak stack depth**: Full-call-chain worst-case stack usage for `x448decaf_exchange` and `x448decaf_derive_key` is **`10,884 B` (~10.63 KiB) in `ReleaseFast`** and **`15,928 B` (~15.55 KiB) in `ReleaseSmall`** (`0–8 B` for `x448decaf_zeroize`).
+- **Call-chain breakdown**: Peak stack depth is governed by upstream `decaf448` `v0.2.0`'s signed 4-bit fixed-window `Element.scalarMul` (8-entry `CachedPoint` stack table), which consumes **`10,108 B`** (`ReleaseFast`) / **`15,152 B`** (`ReleaseSmall`). `x448decaf` reuses a single `Element` slot and isolates `Element.decode`, `Element.encode`, `Element.scalarMul`, `Element.scalarMulBase`, and the SHAKE256 KDF phase into separate `@call(.never_inline, ...)` sibling frames, adding **`776 B`** above `decaf448`'s `scalarMul` baseline. Cortex-M4 firmware integrators should budget at least **12 KiB** (`ReleaseFast`) or **17 KiB** (`ReleaseSmall`) of stack (including caller and interrupt frame headroom).
 
 ### Out-of-Scope Threats
 

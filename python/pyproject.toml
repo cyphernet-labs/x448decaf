@@ -4,13 +4,13 @@ build-backend = "maturin"
 
 [project]
 name = "x448decaf"
-version = "0.1.0"
+version = "0.2.0"
 description = "X448-Decaf (x448decaf-v1) prime-order Elliptic Curve Diffie-Hellman key exchange over RFC 9496 Decaf448 and SHAKE256"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Dr Maxim Orlovsky", email = "orlovsky@cyphernet.io" }]
 requires-python = ">=3.9"
-dependencies = ["decaf448>=0.1.0"]
+dependencies = ["decaf448>=0.2.0"]
 keywords = ["cryptography", "ecc", "ecdh", "x448", "decaf448", "shake256", "rfc9496"]
 classifiers = [
     "Development Status :: 4 - Beta",

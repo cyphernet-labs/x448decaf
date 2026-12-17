@@ -135,7 +135,7 @@ RFC9496_B2_INVALID = [
 
 
 def test_constants_reexports_and_exception_hierarchy() -> None:
-    assert x448decaf.__version__ == "0.1.0"
+    assert x448decaf.__version__ == "0.2.0"
     assert DOMAIN_TAG == "x448decaf-v1"
     assert SHARED_KEY_LEN == 32
     assert SharedKey.LEN == 32
