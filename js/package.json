@@ -1,0 +1,63 @@
+{
+  "name": "x448decaf",
+  "version": "0.2.0",
+  "description": "X448-Decaf (x448decaf-v1) prime-order Elliptic Curve Diffie-Hellman key exchange over RFC 9496 Decaf448 and SHAKE256 (freestanding Zig WebAssembly)",
+  "license": "Apache-2.0",
+  "author": "Dr Maxim Orlovsky <orlovsky@cyphernet.io>",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./wasm": {
+      "types": "./src/wasm.d.ts",
+      "default": "./src/_wasm.js"
+    },
+    "./x448decaf.wasm": "./wasm/x448decaf.wasm"
+  },
+  "files": [
+    "src/**/*.js",
+    "src/**/*.d.ts",
+    "wasm/x448decaf.wasm",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "decaf448": "^0.2.0"
+  },
+  "scripts": {
+    "build:wasm": "node ./scripts/build-wasm.js --dist",
+    "prepack": "node ./scripts/prepare-pack.js",
+    "pretest": "node ./scripts/link-local-decaf448.js",
+    "test": "node --test ./test/*.test.js"
+  },
+  "keywords": [
+    "x448decaf",
+    "x448",
+    "ecdh",
+    "diffie-hellman",
+    "decaf448",
+    "edwards448",
+    "ed448",
+    "goldilocks",
+    "rfc9496",
+    "shake256",
+    "elliptic-curve",
+    "cryptography",
+    "wasm",
+    "zig"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cyphernet-labs/x448decaf.git",
+    "directory": "js"
+  },
+  "homepage": "https://decaf448.org"
+}

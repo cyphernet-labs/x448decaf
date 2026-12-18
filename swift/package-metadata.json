@@ -1,0 +1,17 @@
+{
+  "name": "x448decaf",
+  "description": "X448-Decaf (x448decaf-v1) prime-order Elliptic Curve Diffie-Hellman key exchange over RFC 9496 Decaf448 and SHAKE256 for Swift 6.",
+  "licenseURL": "https://github.com/cyphernet-labs/x448decaf/blob/main/LICENSE",
+  "originalPublicationTime": "2026-12-18T00:00:00Z",
+  "readMeURL": "https://github.com/cyphernet-labs/x448decaf/blob/main/swift/README.md",
+  "repositoryURLs": [
+    "https://github.com/cyphernet-labs/x448decaf",
+    "https://github.com/cyphernet-labs/x448decaf.git"
+  ],
+  "author": {
+    "name": "Dr Maxim Orlovsky",
+    "email": "orlovsky@cyphernet.io",
+    "description": "Cyphernet Labs, Institute for Distributed and Cognitive Systems, Switzerland",
+    "url": "https://cyphernet.io"
+  }
+}

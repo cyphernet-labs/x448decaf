@@ -5,12 +5,17 @@ It is strictly advised against using the library in any production system.__*
 
 A minimal, human-auditable, prime-order Elliptic Curve Diffie-Hellman (ECDH) key exchange library implementing **`x448decaf-v1`** directly on top of RFC 9496 **Decaf448** ([`cyphernet-labs/decaf448.zig`](https://github.com/cyphernet-labs/decaf448.zig), tracked as a git submodule at `deps/decaf448`) and **SHAKE256**.
 
-Ships four language surfaces backed by a single auditable Zig core:
+Ships nine language surfaces backed by a single auditable Zig core:
 
 - **Pure Zig module (`x448decaf`)**: Freestanding Zig `0.17.1` module with zero C exports, reusing `decaf448.SecretKey`, `decaf448.PublicKey`, `decaf448.Tweak`, `decaf448.KeyPair`, `decaf448.orderPublicKeys`, `decaf448.wipeAligned`, and `decaf448.zeroize`.
 - **Freestanding C static library (`libx448decaf.a` + `include/x448decaf.h`)**: Zero-`libc` C99/C11/C++ library exporting strictly 3 `x448decaf_*` symbols and reusing `decaf448_seckey_t` / `decaf448_pubkey_t` from `decaf448.h`.
 - **`no_std` Rust crates (`rust/x448decaf-ffi` + `rust/x448decaf`)**: Safe `#![no_std]` wrapper (MSRV `1.85.0`, edition `2024`) reusing `decaf448::SecretKey`, `decaf448::PublicKey`, `decaf448::Tweak`, `decaf448::KeyPair`, zero-copy `as_ffi()` pointers, `ct_eq`, `ct_is_zero`, and `hex` helpers with `Drop` zeroization and redacted `Debug`.
 - **Typed Python package (`python/` — `x448decaf`)**: Native `abi3-py39` PyO3 (`0.30`, `#![forbid(unsafe_code)]`) + Maturin extension with PEP 561 `.pyi` stubs, interoperating directly with `decaf448.SecretKey`, `decaf448.PublicKey`, `decaf448.Tweak`, `decaf448.KeyPair`, and `decaf448` constant-time utilities.
+- **Go 1.24+ module (`go/` — `github.com/cyphernet-labs/x448decaf/go`)**: Idiomatic Go bindings sharing `decaf448.SecretKey`, `decaf448.PublicKey`, and `decaf448.Tweak` as identical Go type aliases, storing `SharedKey` off-heap in `decaf448.SecretBuffer`, with zero-Zig 6-platform static packaging.
+- **Flutter & Dart package (`flutter/` — `package:x448decaf/x448decaf.dart`)**: Modern Dart 3.10+ `hooks` + `code_assets` (`@Native` leaf FFI) bindings sharing `package:decaf448/decaf448.dart` key types and off-heap `SecretPointer` zeroization across 12 mobile & desktop targets.
+- **Swift 6 package (`swift/` — `import X448Decaf`)**: Safe, `Sendable` Swift 6 bindings with typed `throws(X448DecafError)`, `SecretBox` heap zeroization, `@_exported import Decaf448`, and 9-target `.artifactbundle` packaging.
+- **Kotlin / JVM 22+ library (`kotlin/` — `io.cyphernet:x448decaf`)**: Zero-JNI Project Panama (`java.lang.foreign`) bindings sharing `io.cyphernet.decaf448` key types and off-heap `SecretSegment` arenas across 6 desktop/server JVM platforms.
+- **JavaScript & TypeScript package (`js/` — `x448decaf`)**: Universal zero-import `wasm32-freestanding` ES module + `.d.ts` declarations sharing `decaf448` key classes and `decaf448/wasm`'s linear-memory `ScratchArena` across Node.js, Deno, Bun, Browsers, and Edge Workers.
 
 ### Scope
 
@@ -20,7 +25,7 @@ Ships four language surfaces backed by a single auditable Zig core:
 | Symmetric canonical transcript (`pk_lo \|\| pk_hi`) | Role-explicit (initiator/responder) KEM / HPKE framing |
 | Domain-separated, length-framed SHAKE256 XOF KDF | Returning raw unhashed 56-byte DH shared points |
 | Shared `decaf448` key types & homomorphic additive tweaking | Symmetric AEAD / ECIES, Noise handshakes, or signatures |
-| Freestanding Zig, C, `no_std` Rust, and typed Python | OS RNG / entropy generation |
+| Freestanding Zig, C, `no_std` Rust, Python, Go, Dart/Flutter, Swift, Kotlin, and JS/Wasm | OS RNG / entropy generation |
 
 ---
 
@@ -82,7 +87,7 @@ derived_key (32 bytes, hex):
 a6774ed1479e7cefaa8b01d1e1c730916a3d7e75b05612c6d5b427473082c7d9
 ```
 
-Additional cross-language vectors (64-byte context-bound output, self-DH `B[9]`, 200-byte multi-block context with 150-byte output, and 1/136/137-byte SHAKE256 rate boundaries) are verified identically across Zig, C, Rust, and Python test suites.
+Additional cross-language vectors (64-byte context-bound output, self-DH `B[9]`, 200-byte multi-block context with 150-byte output, and 1/136/137-byte SHAKE256 rate boundaries) are verified identically across Zig, C, Rust, Python, Go, Flutter/Dart, Swift, Kotlin, and JavaScript/WebAssembly test suites.
 
 ---
 
@@ -92,11 +97,16 @@ Additional cross-language vectors (64-byte context-bound output, self-DH `B[9]`,
 deps/decaf448/src/root.zig (pure Zig, 0 C exports)
     │
     ▼
-src/x448.zig ──▶ src/root.zig ──▶ src/c_api.zig (libx448decaf.a, 3 C exports)
+src/x448.zig ──▶ src/root.zig ──▶ src/c_api.zig (libx448decaf, 3 C exports)
   (+ std.crypto.hash.sha3.Shake256)        │
                                            ├──▶ include/x448decaf.h (+ decaf448.h)
                                            ├──▶ rust/x448decaf-ffi ──▶ rust/x448decaf (#![no_std])
-                                           └──▶ python/ (PyO3 0.30 abi3-py39, bridges decaf448)
+                                           ├──▶ python/  (PyO3 0.30 abi3-py39, bridges decaf448)
+                                           ├──▶ go/      (Go 1.24+ cgo + 6-target static prebuilt)
+                                           ├──▶ flutter/ (Dart 3.10+ code_assets + 12-target prebuilt)
+                                           ├──▶ swift/   (Swift 6 SPM + 9-target .artifactbundle)
+                                           ├──▶ kotlin/  (JDK 22+ Panama FFM + 6-target Maven JAR)
+                                           └──▶ js/      (wasm32-freestanding ESM + TypeScript)
 ```
 
 | File | Prod Lines | Prod SLOC* | Purpose |
@@ -328,6 +338,106 @@ Verify PyO3 Rust compilation alone without Maturin:
 cargo check --manifest-path python/Cargo.toml
 ```
 
+### Go Module (`go/` — `github.com/cyphernet-labs/x448decaf/go`)
+
+Idiomatic Go 1.24+ bindings ([`go/README.md`](go/README.md)) re-exporting `decaf448.SecretKey`, `decaf448.PublicKey`, and `decaf448.Tweak` as identical Go type aliases and storing `SharedKey` off-heap in `decaf448.SecretBuffer`:
+
+```go
+alice, _ := x448decaf.KeyPairFromWideBytes(bytes.Repeat([]byte{0x07}, x448decaf.WideScalarLen))
+defer alice.Close()
+bob, _ := x448decaf.KeyPairFromWideBytes(bytes.Repeat([]byte{0x0b}, x448decaf.WideScalarLen))
+defer bob.Close()
+
+sharedAB, _ := alice.Exchange(bob.PublicKey(), []byte("session-v1"))
+defer sharedAB.Close()
+sharedBA, _ := bob.Exchange(alice.PublicKey(), []byte("session-v1"))
+defer sharedBA.Close()
+```
+
+```sh
+./go/scripts/test.sh
+./go/scripts/package.sh --host-only
+```
+
+### Flutter & Dart Package (`flutter/` — `package:x448decaf/x448decaf.dart`)
+
+Dart 3.10+ & Flutter `hooks` + `code_assets` (`@Native` leaf FFI) bindings ([`flutter/README.md`](flutter/README.md)) sharing `package:decaf448/decaf448.dart` key types and off-heap `SecretPointer` zeroization:
+
+```dart
+final alice = KeyPair.fromWideBytes(Uint8List(112)..fillRange(0, 112, 0x07));
+final bob = KeyPair.fromWideBytes(Uint8List(112)..fillRange(0, 112, 0x0b));
+final sharedAB = alice.exchange(bob.publicKey(), context: Uint8List.fromList(utf8.encode('session-v1')));
+final sharedBA = bob.exchange(alice.publicKey(), context: Uint8List.fromList(utf8.encode('session-v1')));
+assert(sharedAB == sharedBA);
+```
+
+```sh
+./flutter/scripts/test.sh
+./flutter/scripts/package.sh --host-only
+```
+
+### Swift 6 Package (`swift/` — `import X448Decaf`)
+
+Swift 6 bindings ([`swift/README.md`](swift/README.md)) with typed `throws(X448DecafError)`, `Sendable` conformance, `SecretBox` heap zeroization, and 9-target `.artifactbundle` staging:
+
+```swift
+import X448Decaf
+
+let alice = try KeyPair.fromWideBytes([UInt8](repeating: 0x07, count: wideScalarLength))
+let bob = try KeyPair.fromWideBytes([UInt8](repeating: 0x0b, count: wideScalarLength))
+let sharedAB = try alice.exchange(peerPublicKey: bob.publicKey, context: Array("session-v1".utf8))
+let sharedBA = try bob.exchange(peerPublicKey: alice.publicKey, context: Array("session-v1".utf8))
+assert(sharedAB == sharedBA)
+```
+
+```sh
+(cd swift && swift test)
+./swift/scripts/package.sh --host-only
+```
+
+### Kotlin / JVM 22+ Library (`kotlin/` — `io.cyphernet:x448decaf`)
+
+Zero-JNI Project Panama (`java.lang.foreign.*`) bindings ([`kotlin/README.md`](kotlin/README.md)) sharing `io.cyphernet.decaf448` key types and off-heap `SecretSegment` arenas:
+
+```kotlin
+KeyPair.fromWideBytes(ByteArray(112) { 0x07 }).use { alice ->
+    KeyPair.fromWideBytes(ByteArray(112) { 0x0b }).use { bob ->
+        val ctx = "session-v1".encodeToByteArray()
+        alice.exchange(bob.publicKey(), ctx).use { sharedAB ->
+            bob.exchange(alice.publicKey(), ctx).use { sharedBA ->
+                check(sharedAB == sharedBA)
+            }
+        }
+    }
+}
+```
+
+```sh
+./kotlin/scripts/test.sh
+./kotlin/scripts/package-maven.sh --host-only
+```
+
+### JavaScript & TypeScript Package (`js/` — `x448decaf`)
+
+Zero-import `wasm32-freestanding` ES module + TypeScript declarations ([`js/README.md`](js/README.md)) sharing `decaf448` key classes and `decaf448/wasm`'s linear-memory `ScratchArena`:
+
+```js
+import { KeyPair } from 'x448decaf';
+
+using alice = KeyPair.fromWideBytes(new Uint8Array(112).fill(0x07));
+using bob = KeyPair.fromWideBytes(new Uint8Array(112).fill(0x0b));
+const ctx = new TextEncoder().encode('session-v1');
+using sharedAB = alice.exchange(bob.publicKey(), ctx);
+using sharedBA = bob.exchange(alice.publicKey(), ctx);
+console.assert(sharedAB.equals(sharedBA));
+```
+
+```sh
+(cd js && npm test && npm pack --dry-run)
+```
+
+See [`docs/publishing.md`](docs/publishing.md) for the complete multi-language pre-release verification matrix and zero-Zig publishing instructions.
+
 ---
 
 ## Benchmarks (`v0.1.0` vs `v0.2.0`)
@@ -353,7 +463,7 @@ Measured on `aarch64-macos` (`zig build bench -Doptimize=ReleaseFast`, 7 trials 
 - Every secret-dependent operation in both the pure-Zig `x448decaf` module and the `libx448decaf` C ABI is empirically trace-checked across **18 bare-metal QEMU target / CPU / optimization configurations** (`thumb-cortex_m4`, `aarch64`, `x86_64`, `riscv64` × `Debug`, `ReleaseSafe`, `ReleaseSmall`, `ReleaseFast`, `272` traced calls each) via [`zig build ct-check`](tools/ct-trace/README.md), requiring a single invariant instruction-address trace and memory-address trace across 16 edge and pseudorandom secrets.
 - Secret scalar multiplication (`S = x * Q`, `pk_self = x * G`) executes in constant time with respect to secret scalars via `decaf448` `v0.2.0`'s division-free, branch-free signed 4-bit fixed-window arithmetic with unconditional linear table scans across all 8 entries (`ctMask` / `ctBarrierU32` volatile barriers, zero secret-dependent branches or secret-indexed memory lookups).
 - Public-key transcript ordering (`decaf448.orderPublicKeys`), cached `KeyPair.public_key` verification (`decaf448.ctEql56Bit`), and canonical identity detection (`decaf448.ctIsZero56Bit`) operate branchlessly across all 14 `u32` words (`56` bytes) through `decaf448.ctBarrierU32` volatile barriers.
-- Rust and Python `SharedKey` equality comparisons run in constant time via `decaf448::ct_eq`.
+- Rust, Python, Go, Flutter/Dart, Swift, Kotlin, and JavaScript `SharedKey` equality comparisons run in constant time via `decaf448`'s constant-time equality primitives.
 - Zig and C test suites include `std.crypto.timing_safe.classify` / `declassify` taint tests compatible with Valgrind (`-fvalgrind`) on Valgrind-supported hosts.
 - Validation of untrusted inputs (non-canonical secret keys, invalid/identity peer public keys, zero output lengths) returns early on invalid inputs; validity is part of the API contract.
 
@@ -363,6 +473,7 @@ Measured on `aarch64-macos` (`zig build bench -Doptimize=ReleaseFast`, 7 trials 
   - Inside `libx448decaf` (`src/x448.zig`): all `x448decaf`-owned secret stack temporaries — parsed `Scalar`, curve `Element` buffers (`Element.zeroize`), raw `S.encode()` bytes, the 196-byte transcript header, and the **entire** `Shake256` struct (`secureZeroShake` via `decaf448.wipeAligned`, including the 64-byte capacity and 136-byte absorb/squeeze buffer that Zig's `Shake256.final()` leaves uncleared) — are wiped via volatile word stores on both success and error exit paths.
   - Inside Rust (`rust/x448decaf`): `SecretKey::as_ffi()` and `PublicKey::as_ffi()` pass FFI pointers directly in place without creating extra stack secret copies; `SharedKey`, `KeyPair` (via `decaf448::SecretKey`), and `exchange`'s internal `SharedKey` buffer on error are wiped via `x448decaf_zeroize` / `decaf448_zeroize`. Caller-provided `derive_key` output buffers are left unmodified on error and should be wiped by the caller via `x448decaf::zeroize`.
   - Inside Python (`python/`): `SharedKey` and `KeyPair` wipe their native Rust storage in place on `.zeroize()`, context-manager exit (`with`), and garbage collection (`Drop`), and Rust temporary copies extracted from Python `bytearray` inputs are wiped via `x448decaf::zeroize` on `Drop`.
+  - Inside Go (`go/`), Flutter/Dart (`flutter/`), Swift (`swift/`), Kotlin/JVM (`kotlin/`), and JavaScript/WebAssembly (`js/`): `SharedKey` and `KeyPair` store secret bytes in zeroizing native/linear-memory containers (`SecretBuffer`, `SecretPointer`, `SecretBox`, `SecretSegment`, and `ScratchArena`) wiped deterministically via `x448decaf_zeroize` / `decaf448_zeroize` on `.Close()` / `.dispose()` / `.close()` / `[Symbol.dispose]()` or runtime finalization.
 - **Inherent limits (NOT guaranteed wiped)**:
   - Compiler ABI parameter/return copies, register spills, and stack residue inside popped callee frames of upstream `decaf448` (`Element.decode`, `Element.encode`, `sqrtRatioM1`, `scalarMul`) and Zig's `std.crypto` SHAKE256/Keccak permutation cannot be scrubbed by `x448decaf`.
   - In Python, immutable `bytes` objects (including caller-supplied `bytes`, `.to_bytes()` return values, and transient `bytes` created when bridging `decaf448.SecretKey` or `memoryview.tobytes()`) cannot be wiped in place under CPython's immutability model and `#![forbid(unsafe_code)]`.

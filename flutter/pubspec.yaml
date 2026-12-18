@@ -1,0 +1,39 @@
+name: x448decaf
+description: >-
+  X448-Decaf (x448decaf-v1) prime-order Elliptic Curve Diffie-Hellman key
+  exchange over RFC 9496 Decaf448 and SHAKE256 for Flutter and Dart.
+version: 0.2.0
+homepage: https://decaf448.org
+repository: https://github.com/cyphernet-labs/x448decaf/tree/master/flutter
+issue_tracker: https://github.com/cyphernet-labs/x448decaf/issues
+
+topics:
+  - cryptography
+  - ecdh
+  - x448
+  - decaf448
+  - ffi
+
+platforms:
+  android:
+  ios:
+  linux:
+  macos:
+  windows:
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  code_assets: ^2.0.0
+  decaf448: ^0.2.0
+  ffi: ^2.1.4
+  hooks: ^2.2.0
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  test: ^1.28.0
+
+dependency_overrides:
+  decaf448:
+    path: ../deps/decaf448/flutter

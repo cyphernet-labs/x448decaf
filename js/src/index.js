@@ -1,0 +1,45 @@
+export {
+  CUSTOM_INSPECT,
+  Decaf448Error,
+  ELEMENT_LEN,
+  Element,
+  PUBLIC_KEY_LEN,
+  PublicKey,
+  SCALAR_LEN,
+  SECRET_KEY_LEN,
+  Scalar,
+  SecretKey,
+  TWEAK_LEN,
+  Tweak,
+  WIDE_SCALAR_LEN,
+  compareBytesLex,
+  ctEq,
+  ctIsZero,
+  decodeHex,
+  encodeHex,
+  encodeHexLower,
+  encodeHexUpper,
+  orderPublicKeys,
+  requireFixedBytes,
+  requireUint8Array,
+  secretFinalizer,
+  sortPublicKeys,
+  zeroize,
+} from 'decaf448';
+
+export { initSync, isInitialized } from './_wasm.js';
+export { ErrorCode, X448DecafError, X448ErrorCode } from './error.js';
+export { KeyPair, Keypair, SharedKey } from './keys.js';
+export {
+  DOMAIN_TAG,
+  SHARED_KEY_LEN,
+  deriveKey,
+  deriveKeyInto,
+  deriveKeyPair,
+  deriveKeyPairInto,
+  deriveKeypair,
+  deriveKeypairInto,
+  exchange,
+  exchangeKeyPair,
+  exchangeKeypair,
+} from './x448decaf.js';
