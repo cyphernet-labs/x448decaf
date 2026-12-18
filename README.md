@@ -7,10 +7,10 @@ A minimal, human-auditable, prime-order Elliptic Curve Diffie-Hellman (ECDH) key
 
 Ships four language surfaces backed by a single auditable Zig core:
 
-- **Pure Zig module (`x448decaf`)**: Freestanding Zig `0.17.1` module with zero C exports, reusing `decaf448.SecretKey`, `decaf448.PublicKey`, `decaf448.Tweak`, and `decaf448.zeroize`.
+- **Pure Zig module (`x448decaf`)**: Freestanding Zig `0.17.1` module with zero C exports, reusing `decaf448.SecretKey`, `decaf448.PublicKey`, `decaf448.Tweak`, `decaf448.KeyPair`, `decaf448.orderPublicKeys`, `decaf448.wipeAligned`, and `decaf448.zeroize`.
 - **Freestanding C static library (`libx448decaf.a` + `include/x448decaf.h`)**: Zero-`libc` C99/C11/C++ library exporting strictly 3 `x448decaf_*` symbols and reusing `decaf448_seckey_t` / `decaf448_pubkey_t` from `decaf448.h`.
-- **`no_std` Rust crates (`rust/x448decaf-ffi` + `rust/x448decaf`)**: Safe `#![no_std]` wrapper (MSRV `1.85.0`, edition `2024`) reusing `decaf448::SecretKey`, `decaf448::PublicKey`, and `decaf448::Tweak` with `Drop` zeroization, redacted `Debug`, and constant-time equality on `SharedKey`.
-- **Typed Python package (`python/` — `x448decaf`)**: Native `abi3-py39` PyO3 (`0.30`, `#![forbid(unsafe_code)]`) + Maturin extension with PEP 561 `.pyi` stubs, interoperating directly with `decaf448.SecretKey`, `decaf448.PublicKey`, and `decaf448.Tweak`.
+- **`no_std` Rust crates (`rust/x448decaf-ffi` + `rust/x448decaf`)**: Safe `#![no_std]` wrapper (MSRV `1.85.0`, edition `2024`) reusing `decaf448::SecretKey`, `decaf448::PublicKey`, `decaf448::Tweak`, `decaf448::KeyPair`, zero-copy `as_ffi()` pointers, `ct_eq`, `ct_is_zero`, and `hex` helpers with `Drop` zeroization and redacted `Debug`.
+- **Typed Python package (`python/` — `x448decaf`)**: Native `abi3-py39` PyO3 (`0.30`, `#![forbid(unsafe_code)]`) + Maturin extension with PEP 561 `.pyi` stubs, interoperating directly with `decaf448.SecretKey`, `decaf448.PublicKey`, `decaf448.Tweak`, `decaf448.KeyPair`, and `decaf448` constant-time utilities.
 
 ### Scope
 
@@ -101,11 +101,11 @@ src/x448.zig ──▶ src/root.zig ──▶ src/c_api.zig (libx448decaf.a, 3 C
 
 | File | Prod Lines | Prod SLOC* | Purpose |
 | --- | ---: | ---: | --- |
-| `src/x448.zig` | 374 | 224 | `x448decaf-v1` ECDH, branchless `orderPublicKeys`, SHAKE256 KDF, `KeyPair`, full-state wiping |
-| `src/root.zig` | 52 | 14 | Pure-Zig public re-exports + `decaf448` key types & `zeroize` (zero C exports) |
+| `src/x448.zig` | 394 | 223 | `x448decaf-v1` ECDH, SHAKE256 KDF, `KeyPair` (`decaf448.KeyPair` interop), full-state wiping |
+| `src/root.zig` | 69 | 19 | Pure-Zig public re-exports + `decaf448` key types, `orderPublicKeys` & `zeroize` (zero C exports) |
 | `src/c_api.zig` | 165 | 80 | 3 `callconv(.c)` exports, ABI layout checks, null & aliasing guards |
-| `include/x448decaf.h` | 164 | 38 | Standalone freestanding C99/C11/C++ header including `"decaf448.h"` |
-| **Total (`src/*.zig`)** | **591** | **318** | *(Plus 1,719 lines of inline Zig unit, vector, ABI parity, aliasing, and taint tests)* |
+| `include/x448decaf.h` | 163 | 38 | Standalone freestanding C99/C11/C++ header including `"decaf448.h"` |
+| **Total (`src/*.zig`)** | **628** | **322** | *(Plus 1,814 lines of inline Zig unit, vector, ABI parity, aliasing, and taint tests)* |
 
 *\*Non-comment, non-blank production source lines (excluding inline `test` sections).*
 
@@ -117,7 +117,7 @@ src/x448.zig ──▶ src/root.zig ──▶ src/c_api.zig (libx448decaf.a, 3 C
 
 ## Submodule Setup & Toolchains
 
-Clone with submodules initialized (`deps/decaf448` tracks `cyphernet-labs/decaf448.zig` `v0.2.0` pinned at `ce0dab7a`):
+Clone with submodules initialized (`deps/decaf448` tracks `cyphernet-labs/decaf448.zig` `v0.2.0` pinned at `f6d9863b`):
 
 ```sh
 git clone --recurse-submodules https://github.com/cyphernet-labs/x448decaf.git
@@ -336,13 +336,13 @@ Measured on `aarch64-macos` (`zig build bench -Doptimize=ReleaseFast`, 7 trials 
 
 | Operation | `v0.1.0` Median | `v0.2.0` Median | Speedup | `v0.2.0` Throughput |
 | --- | ---: | ---: | ---: | ---: |
-| `KeyPair.fromSecretKey (56B)` | 524.23 us | **35.47 us** | **14.78x** | 28,191 ops/s |
-| `KeyPair.fromSeedWide (112B)` | 527.77 us | **35.60 us** | **14.82x** | 28,088 ops/s |
-| `KeyPair.tweakAdd (56B)` | 552.69 us | **44.20 us** | **12.50x** | 22,626 ops/s |
-| `exchange (32B, empty ctx)` | 1,094.83 us | **135.13 us** | **8.10x** | 7,400 ops/s |
-| `KeyPair.exchange (32B, 32B ctx)` | 1,090.80 us | **134.94 us** | **8.08x** | 7,411 ops/s |
-| `deriveKey (64B, 32B ctx)` | 1,093.24 us | **137.47 us** | **7.95x** | 7,274 ops/s |
-| `deriveKey (256B, 128B ctx)` | 1,100.35 us | **135.97 us** | **8.09x** | 7,355 ops/s |
+| `KeyPair.fromSecretKey (56B)` | 524.23 us | **35.21 us** | **14.89x** | 28,404 ops/s |
+| `KeyPair.fromSeedWide (112B)` | 527.77 us | **35.29 us** | **14.96x** | 28,340 ops/s |
+| `KeyPair.tweakAdd (56B)` | 552.69 us | **35.43 us** | **15.60x** | 28,226 ops/s |
+| `exchange (32B, empty ctx)` | 1,094.83 us | **133.89 us** | **8.18x** | 7,469 ops/s |
+| `KeyPair.exchange (32B, 32B ctx)` | 1,090.80 us | **133.69 us** | **8.16x** | 7,480 ops/s |
+| `deriveKey (64B, 32B ctx)` | 1,093.24 us | **133.70 us** | **8.18x** | 7,479 ops/s |
+| `deriveKey (256B, 128B ctx)` | 1,100.35 us | **134.31 us** | **8.19x** | 7,445 ops/s |
 
 ---
 
@@ -350,19 +350,19 @@ Measured on `aarch64-macos` (`zig build bench -Doptimize=ReleaseFast`, 7 trials 
 
 ### Constant-Time Execution
 
-- Every secret-dependent operation in both the pure-Zig `x448decaf` module and the `libx448decaf` C ABI is empirically trace-checked across **18 bare-metal QEMU target / CPU / optimization configurations** (`thumb-cortex_m4`, `aarch64`, `x86_64`, `riscv64` × `Debug`, `ReleaseSafe`, `ReleaseSmall`, `ReleaseFast`) via [`zig build ct-check`](tools/ct-trace/README.md), requiring a single invariant instruction-address trace and memory-address trace across 16 edge and pseudorandom secrets.
+- Every secret-dependent operation in both the pure-Zig `x448decaf` module and the `libx448decaf` C ABI is empirically trace-checked across **18 bare-metal QEMU target / CPU / optimization configurations** (`thumb-cortex_m4`, `aarch64`, `x86_64`, `riscv64` × `Debug`, `ReleaseSafe`, `ReleaseSmall`, `ReleaseFast`, `272` traced calls each) via [`zig build ct-check`](tools/ct-trace/README.md), requiring a single invariant instruction-address trace and memory-address trace across 16 edge and pseudorandom secrets.
 - Secret scalar multiplication (`S = x * Q`, `pk_self = x * G`) executes in constant time with respect to secret scalars via `decaf448` `v0.2.0`'s division-free, branch-free signed 4-bit fixed-window arithmetic with unconditional linear table scans across all 8 entries (`ctMask` / `ctBarrierU32` volatile barriers, zero secret-dependent branches or secret-indexed memory lookups).
-- Public-key transcript ordering (`orderPublicKeys`), cached `KeyPair.public_key` verification (`ctEql56`), and canonical identity detection (`ctIsZero56`) operate branchlessly across all 14 `u32` words (`56` bytes) through `ctBarrierU32` volatile barriers.
-- Rust and Python `SharedKey` equality comparisons run in constant time.
+- Public-key transcript ordering (`decaf448.orderPublicKeys`), cached `KeyPair.public_key` verification (`decaf448.ctEql56Bit`), and canonical identity detection (`decaf448.ctIsZero56Bit`) operate branchlessly across all 14 `u32` words (`56` bytes) through `decaf448.ctBarrierU32` volatile barriers.
+- Rust and Python `SharedKey` equality comparisons run in constant time via `decaf448::ct_eq`.
 - Zig and C test suites include `std.crypto.timing_safe.classify` / `declassify` taint tests compatible with Valgrind (`-fvalgrind`) on Valgrind-supported hosts.
 - Validation of untrusted inputs (non-canonical secret keys, invalid/identity peer public keys, zero output lengths) returns early on invalid inputs; validity is part of the API contract.
 
 ### Memory Hygiene Scope & Limits
 
 - **Explicitly wiped**:
-  - Inside `libx448decaf` (`src/x448.zig`): all `x448decaf`-owned secret stack temporaries — parsed `Scalar`, reused `Element` buffers (`secureZeroElement`), raw `S.encode()` bytes, and the **entire** `Shake256` struct (`secureZeroShake`, including the 64-byte capacity and 136-byte absorb/squeeze buffer that Zig's `Shake256.final()` leaves uncleared) — are wiped via `std.crypto.secureZero` on both success and error exit paths.
-  - Inside Rust (`rust/x448decaf`): `SharedKey`, `KeyPair` (via `decaf448::SecretKey`), the stack-staged FFI secret key copy (`StackSeckey`), and `exchange`'s internal `SharedKey` buffer on error are wiped via `x448decaf_zeroize`. Caller-provided `derive_key` output buffers are left unmodified on error and should be wiped by the caller via `x448decaf::zeroize`.
-  - Inside Python (`python/`): `SharedKey` and `KeyPair` wipe their native Rust storage on `.zeroize()` and garbage collection (`Drop`), and Rust temporary copies extracted from Python `bytearray` inputs are wiped via `x448decaf::zeroize` on `Drop`.
+  - Inside `libx448decaf` (`src/x448.zig`): all `x448decaf`-owned secret stack temporaries — parsed `Scalar`, curve `Element` buffers (`Element.zeroize`), raw `S.encode()` bytes, the 196-byte transcript header, and the **entire** `Shake256` struct (`secureZeroShake` via `decaf448.wipeAligned`, including the 64-byte capacity and 136-byte absorb/squeeze buffer that Zig's `Shake256.final()` leaves uncleared) — are wiped via volatile word stores on both success and error exit paths.
+  - Inside Rust (`rust/x448decaf`): `SecretKey::as_ffi()` and `PublicKey::as_ffi()` pass FFI pointers directly in place without creating extra stack secret copies; `SharedKey`, `KeyPair` (via `decaf448::SecretKey`), and `exchange`'s internal `SharedKey` buffer on error are wiped via `x448decaf_zeroize` / `decaf448_zeroize`. Caller-provided `derive_key` output buffers are left unmodified on error and should be wiped by the caller via `x448decaf::zeroize`.
+  - Inside Python (`python/`): `SharedKey` and `KeyPair` wipe their native Rust storage in place on `.zeroize()`, context-manager exit (`with`), and garbage collection (`Drop`), and Rust temporary copies extracted from Python `bytearray` inputs are wiped via `x448decaf::zeroize` on `Drop`.
 - **Inherent limits (NOT guaranteed wiped)**:
   - Compiler ABI parameter/return copies, register spills, and stack residue inside popped callee frames of upstream `decaf448` (`Element.decode`, `Element.encode`, `sqrtRatioM1`, `scalarMul`) and Zig's `std.crypto` SHAKE256/Keccak permutation cannot be scrubbed by `x448decaf`.
   - In Python, immutable `bytes` objects (including caller-supplied `bytes`, `.to_bytes()` return values, and transient `bytes` created when bridging `decaf448.SecretKey` or `memoryview.tobytes()`) cannot be wiped in place under CPython's immutability model and `#![forbid(unsafe_code)]`.
@@ -371,8 +371,8 @@ Measured on `aarch64-macos` (`zig build bench -Doptimize=ReleaseFast`, 7 trials 
 ### Embedded Stack Usage & Freestanding Requirements (ARM Cortex-M4)
 
 - **Zero `libc`, zero heap, zero `u128`**: `libx448decaf.a` compiles for `thumb-freestanding-none` (`-mcpu cortex_m4`) with zero `libc`, zero OS syscalls, zero dynamic allocation, and zero `u128` software-emulation helpers (requiring only standard compiler-rt/libgcc `memcpy`/`memset`, plus 64-bit shift helpers such as `__ashldi3`/`__lshrdi3` in `ReleaseSmall`).
-- **Measured ARM Cortex-M4 peak stack depth**: Full-call-chain worst-case stack usage for `x448decaf_exchange` and `x448decaf_derive_key` is **`10,968 B` (~10.71 KiB) in `ReleaseFast`** and **`16,012 B` (~15.64 KiB) in `ReleaseSmall`** (`16 B` for `x448decaf_zeroize`).
-- **Call-chain breakdown**: Peak stack depth is governed by upstream `decaf448` `v0.2.0`'s signed 4-bit fixed-window `Element.scalarMul` (8-entry `CachedPoint` stack table), which consumes **`10,108 B`** (`ReleaseFast`) / **`15,152 B`** (`ReleaseSmall`). `x448decaf` isolates `parseSecretKey`, `Element.decode`, `derivePublicKeyBytes`, `deriveWithValidatedInputs`, `Element.scalarMul`, `Element.encode`, and `deriveTranscriptKey` into separate sibling frames, adding **`860 B`** above `decaf448`'s `scalarMul` baseline. Cortex-M4 firmware integrators should budget at least **12 KiB** (`ReleaseFast`) or **17 KiB** (`ReleaseSmall`) of stack (including caller and interrupt frame headroom).
+- **Measured ARM Cortex-M4 peak stack depth**: Full-call-chain worst-case stack usage for `x448decaf_exchange` and `x448decaf_derive_key` is **`10,968 B` (~10.71 KiB) in `ReleaseFast`** and **`16,208 B` (~15.83 KiB) in `ReleaseSmall`** (`16 B` for `x448decaf_zeroize`), empirically verified via Cortex-M4 QEMU stack watermarking.
+- **Call-chain breakdown**: Peak stack depth is governed by upstream `decaf448` `v0.2.0`'s signed 4-bit fixed-window `Element.scalarMul` (8-entry `CachedPoint` stack table), which consumes **`10,108 B`** (`ReleaseFast`). `x448decaf` isolates `parseSecretKey`, `Element.decode`, `derivePublicKeyBytes`, `deriveWithValidatedInputs`, `Element.scalarMul`, `Element.encode`, and `deriveTranscriptKey` into separate sibling frames, adding **`860 B`** above `decaf448`'s `scalarMul` baseline. Cortex-M4 firmware integrators should budget at least **12 KiB** (`ReleaseFast`) or **17 KiB** (`ReleaseSmall`) of stack (including caller and interrupt frame headroom).
 
 ### Out-of-Scope Threats
 

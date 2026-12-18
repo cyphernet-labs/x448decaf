@@ -53,6 +53,12 @@ pub const PublicKey = decaf448.PublicKey;
 /// Canonical 56-byte little-endian additive tweak encoding a scalar in `[0, l - 1]`.
 pub const Tweak = decaf448.Tweak;
 
+/// Canonical lexicographically ordered pair of Decaf448 public keys (`lo <= hi`).
+pub const OrderedPublicKeys = decaf448.OrderedPublicKeys;
+
+/// Branchlessly orders two 56-byte public keys in ascending unsigned byte order.
+pub const orderPublicKeys = decaf448.orderPublicKeys;
+
 /// Default 32-byte derived symmetric shared key returned by `exchange`.
 pub const SharedKey = [SHARED_KEY_LEN]u8;
 
@@ -70,7 +76,7 @@ pub const Error = error{
 /// bound into the SHAKE256 transcript. Wipes all secret intermediates before return.
 pub fn exchange(sk: SecretKey, peer_pk: PublicKey, context: []const u8) Error!SharedKey {
     var out: SharedKey align(@alignOf(usize)) = undefined;
-    defer secureZeroAligned(&out);
+    defer decaf448.wipeAligned(SHARED_KEY_LEN, &out);
     try deriveKeyFromPtr(&sk, &peer_pk, context, &out);
     return out;
 }
@@ -90,6 +96,30 @@ pub fn deriveKey(
     try deriveKeyFromPtr(&sk, &peer_pk, context, out);
 }
 
+/// Performs a symmetric `x448decaf-v1` key exchange directly on a shared
+/// `decaf448.KeyPair`, verifying its cached `public_key` in constant time.
+pub fn exchangeKeyPair(
+    kp: *const decaf448.KeyPair,
+    peer_pk: PublicKey,
+    context: []const u8,
+) Error!SharedKey {
+    var out: SharedKey align(@alignOf(usize)) = undefined;
+    defer decaf448.wipeAligned(SHARED_KEY_LEN, &out);
+    try deriveCore(&kp.secret_key, &kp.public_key, &peer_pk, context, &out);
+    return out;
+}
+
+/// Performs a symmetric `x448decaf-v1` key derivation directly on a shared
+/// `decaf448.KeyPair`, verifying its cached `public_key` in constant time.
+pub fn deriveKeyPair(
+    kp: *const decaf448.KeyPair,
+    peer_pk: PublicKey,
+    context: []const u8,
+    out: []u8,
+) Error!void {
+    try deriveCore(&kp.secret_key, &kp.public_key, &peer_pk, context, out);
+}
+
 /// Pointer-forwarding entry point shared by `exchange`, `deriveKey`, and `c_api.zig`
 /// to avoid unzeroized by-value stack copies of `SecretKey` across call boundaries.
 pub fn deriveKeyFromPtr(
@@ -102,29 +132,37 @@ pub fn deriveKeyFromPtr(
 }
 
 /// Validated Decaf448 key pair caching `public_key = derivePublicKey(secret_key)`
-/// at construction.
+/// at construction and delegating key management to `decaf448.KeyPair`.
 ///
 /// Exchange methods verify the cached public key against `secret_key` in constant
 /// time before using it, so inconsistent public-field mutations fail with
 /// `error.InvalidPublicKey`. Construct pairs via `fromSecretKey`, `fromSeedWide`,
-/// or `tweakAdd`. Always call `defer kp.zeroize();` when disposing of a `KeyPair`.
+/// `fromDecaf`, or `tweakAdd`. Always call `defer kp.zeroize();` when disposing
+/// of a `KeyPair`.
 pub const KeyPair = struct {
     secret_key: SecretKey,
     public_key: PublicKey,
 
+    /// Wraps an already-constructed `decaf448.KeyPair` without re-deriving `sk * G`.
+    pub inline fn fromDecaf(kp: decaf448.KeyPair) KeyPair {
+        return .{
+            .secret_key = kp.secret_key,
+            .public_key = kp.public_key,
+        };
+    }
+
+    /// Converts this key pair to a shared `decaf448.KeyPair` with identical bytes.
+    pub inline fn toDecaf(self: KeyPair) decaf448.KeyPair {
+        return .{
+            .secret_key = self.secret_key,
+            .public_key = self.public_key,
+        };
+    }
+
     /// Validates `sk` in `[1, l - 1]` and derives its canonical public key `sk * G`.
     pub fn fromSecretKey(sk: SecretKey) Error!KeyPair {
-        var x = Scalar.fromBytesCanonical(sk) catch return error.InvalidSecretKey;
-        defer x.zeroize();
-        if (x.isZero()) return error.InvalidSecretKey;
-
-        var pk_elem = Element.scalarMulBase(x);
-        defer secureZeroElement(&pk_elem);
-
-        return .{
-            .secret_key = sk,
-            .public_key = pk_elem.encode(),
-        };
+        const kp = decaf448.KeyPair.fromSecretKey(sk) catch return error.InvalidSecretKey;
+        return fromDecaf(kp);
     }
 
     /// Derives a `KeyPair` by reducing 112 uniform seed bytes modulo `l`
@@ -132,24 +170,26 @@ pub const KeyPair = struct {
     ///
     /// Returns `error.InvalidSecretKey` if the reduced scalar equals `0 mod l`.
     pub fn fromSeedWide(wide_seed: [112]u8) Error!KeyPair {
-        var x = Scalar.fromBytesWide(wide_seed);
-        defer x.zeroize();
-        if (x.isZero()) return error.InvalidSecretKey;
+        const kp = decaf448.KeyPair.fromSeedWide(wide_seed) catch return error.InvalidSecretKey;
+        return fromDecaf(kp);
+    }
 
-        var pk_elem = Element.scalarMulBase(x);
-        defer secureZeroElement(&pk_elem);
+    /// Alias for `fromSeedWide` matching `decaf448.KeyPair.fromBytesWide`.
+    pub const fromBytesWide = fromSeedWide;
 
-        return .{
-            .secret_key = x.toBytes(),
-            .public_key = pk_elem.encode(),
-        };
+    /// Validates `secret_key` in `[1, l - 1]` and checks `public_key == secret_key * G`
+    /// in constant time via `decaf448.KeyPair.validate`.
+    pub fn validate(self: *const KeyPair) decaf448.Error!void {
+        var kp: decaf448.KeyPair align(@alignOf(usize)) = self.toDecaf();
+        defer decaf448.wipeAligned(@sizeOf(decaf448.KeyPair), std.mem.asBytes(&kp));
+        return kp.validate();
     }
 
     /// Performs a symmetric `x448decaf-v1` key exchange using the cached public key
     /// and returns a 32-byte `SharedKey`.
     pub fn exchange(self: *const KeyPair, peer_pk: PublicKey, context: []const u8) Error!SharedKey {
         var out: SharedKey align(@alignOf(usize)) = undefined;
-        defer secureZeroAligned(&out);
+        defer decaf448.wipeAligned(SHARED_KEY_LEN, &out);
         try deriveCore(&self.secret_key, &self.public_key, &peer_pk, context, &out);
         return out;
     }
@@ -165,32 +205,53 @@ pub const KeyPair = struct {
         try deriveCore(&self.secret_key, &self.public_key, &peer_pk, context, out);
     }
 
-    /// Returns a new additively tweaked key pair `(sk + tweak mod l, pk + tweak * G)`.
+    /// Returns a new additively tweaked key pair `(sk + tweak mod l, (sk + tweak) * G)`
+    /// in a single constant-time base-point multiplication via `decaf448.KeyPair.tweakAdd`.
     ///
     /// Preserves the `KeyPair` homomorphism invariant and wipes intermediate secret
     /// key material on both success and error exit paths.
     pub fn tweakAdd(self: *const KeyPair, tweak: Tweak) decaf448.Error!KeyPair {
-        var new_sk: SecretKey align(@alignOf(usize)) = try decaf448.tweakAddSecret(self.secret_key, tweak);
-        defer secureZeroAligned(&new_sk);
-        const new_pk = try decaf448.tweakAddPublic(self.public_key, tweak);
-        return .{
-            .secret_key = new_sk,
-            .public_key = new_pk,
-        };
+        var kp: decaf448.KeyPair align(@alignOf(usize)) = self.toDecaf();
+        defer decaf448.wipeAligned(@sizeOf(decaf448.KeyPair), std.mem.asBytes(&kp));
+        var tweaked = try kp.tweakAdd(tweak);
+        if (@as(bool, @bitCast(decaf448.ctIsZero56Bit(&self.public_key)))) {
+            tweaked.zeroize();
+            return error.InvalidPublicKey;
+        }
+        return fromDecaf(tweaked);
+    }
+
+    /// Constant-time equality over both `secret_key` and `public_key`.
+    pub fn eql(self: KeyPair, other: KeyPair) bool {
+        const sk_eq: u32 = decaf448.ctEql56Bit(&self.secret_key, &other.secret_key);
+        const pk_eq: u32 = decaf448.ctEql56Bit(&self.public_key, &other.public_key);
+        return @bitCast(@as(u1, @truncate(decaf448.ctBarrierU32(sk_eq & pk_eq))));
+    }
+
+    /// Constant-time selection: returns `b` when `cond == 1`, `a` when `0`.
+    pub inline fn ctSelect(a: KeyPair, b: KeyPair, cond: u1) KeyPair {
+        return fromDecaf(decaf448.KeyPair.ctSelect(a.toDecaf(), b.toDecaf(), cond));
+    }
+
+    /// Constant-time in-place conditional swap of two key pairs when `swap == 1`.
+    pub inline fn ctCondSwap(a: *KeyPair, b: *KeyPair, swap: u1) void {
+        decaf448.ctCondSwap56(&a.secret_key, &b.secret_key, swap);
+        decaf448.ctCondSwap56(&a.public_key, &b.public_key, swap);
     }
 
     /// Securely wipes all bytes of this `KeyPair` (`secret_key` and `public_key`)
     /// using volatile writes so the compiler cannot elide cleanup.
     pub fn zeroize(self: *KeyPair) void {
-        if (!@inComptime()) {
-            std.crypto.secureZero(u8, std.mem.asBytes(self));
-        }
+        decaf448.zeroize(std.mem.asBytes(self));
     }
 };
 
+/// Naming alias matching `decaf448.Keypair` and `schnorr448.Keypair`.
+pub const Keypair = KeyPair;
+
 comptime {
     std.debug.assert(@sizeOf(KeyPair) == @sizeOf(SecretKey) + @sizeOf(PublicKey));
-    std.debug.assert(@alignOf(Element) >= @alignOf(u32) and @sizeOf(Element) % @sizeOf(u32) == 0);
+    std.debug.assert(@sizeOf(decaf448.KeyPair) % @sizeOf(usize) == 0);
     std.debug.assert(@alignOf(Shake256) >= @alignOf(usize) and @sizeOf(Shake256) % @sizeOf(usize) == 0);
 }
 
@@ -198,14 +259,21 @@ comptime {
 // Internal Helpers
 // ============================================================================
 
+/// Fixed byte length of the `x448decaf-v1` transcript header preceding `context`:
+/// `"x448decaf-v1"` (12) || `S.encode()` (56) || `pk_lo` (56) || `pk_hi` (56) || `out_len` (8) || `ctx_len` (8) == 196.
+const TRANSCRIPT_PREFIX_LEN: usize = DOMAIN_TAG.len + 56 + 56 + 56 + 8 + 8;
+
+/// Word-aligned staging capacity (`200` bytes == `25 * 8` == `50 * 4`) for `wipeAligned`.
+const TRANSCRIPT_BUF_LEN: usize = 200;
+
 /// Shared constant-time ECDH + SHAKE256 derivation core for stateless and
 /// `KeyPair` entry points.
 ///
 /// Rejects invalid `out.len`, `sk`, and `peer_pk` up front, optionally verifies
-/// an expected cached local public key in constant time (`ctEql56`) before
-/// running variable-base DH, and isolates curve and KDF phases into sibling
-/// stack frames so peak stack depth stays minimal on constrained 32-bit targets
-/// (e.g., ARM Cortex-M4).
+/// an expected cached local public key in constant time (`decaf448.ctEql56Bit`)
+/// before running variable-base DH, and isolates curve and KDF phases into
+/// sibling stack frames so peak stack depth stays minimal on constrained 32-bit
+/// targets (e.g., ARM Cortex-M4).
 fn deriveCore(
     sk: *const SecretKey,
     expected_pk_self: ?*const PublicKey,
@@ -218,15 +286,17 @@ fn deriveCore(
     var x = try parseSecretKey(sk);
     defer x.zeroize();
 
-    if (ctIsZero56(peer_pk)) return error.InvalidPublicKey;
+    if (@as(bool, @bitCast(decaf448.ctIsZero56Bit(peer_pk)))) return error.InvalidPublicKey;
     var decoded = @call(.never_inline, Element.decode, .{peer_pk.*});
     const peer_elem: *Element = if (decoded) |*e| e else |_| return error.InvalidPublicKey;
-    defer secureZeroElement(peer_elem);
+    defer peer_elem.zeroize();
 
     var pk_self: PublicKey align(@alignOf(usize)) = derivePublicKeyBytes(&x);
-    defer secureZeroAligned(&pk_self);
+    defer decaf448.wipeAligned(56, &pk_self);
     if (expected_pk_self) |expected| {
-        if (!ctEql56(&pk_self, expected)) return error.InvalidPublicKey;
+        if (!@as(bool, @bitCast(decaf448.ctEql56Bit(&pk_self, expected)))) {
+            return error.InvalidPublicKey;
+        }
     }
 
     try deriveWithValidatedInputs(&x, &pk_self, peer_elem, peer_pk, context, out);
@@ -248,7 +318,7 @@ noinline fn parseSecretKey(sk: *const SecretKey) Error!Scalar {
 /// variable-base `Element.scalarMul`.
 noinline fn derivePublicKeyBytes(x: *const Scalar) PublicKey {
     var self_elem = Element.scalarMulBase(x.*);
-    defer secureZeroElement(&self_elem);
+    defer self_elem.zeroize();
     return self_elem.encode();
 }
 
@@ -257,7 +327,8 @@ noinline fn encodeElement(elem: *const Element) [56]u8 {
     return @call(.never_inline, Element.encode, .{elem.*});
 }
 
-/// Absorbs the full `x448decaf-v1` transcript into SHAKE256, squeezes `out`, and wipes the sponge.
+/// Assembles the fixed 196-byte `x448decaf-v1` header, absorbs it alongside any
+/// `context` into SHAKE256, squeezes `out`, and wipes both the header and sponge.
 fn deriveTranscriptKey(
     s_bytes: *const [56]u8,
     pk_self: *const PublicKey,
@@ -265,22 +336,22 @@ fn deriveTranscriptKey(
     context: []const u8,
     out: []u8,
 ) void {
-    const ordered = orderPublicKeys(pk_self.*, peer_pk.*);
+    const ordered = decaf448.orderPublicKeys(pk_self.*, peer_pk.*);
 
-    var out_len_le: [8]u8 = undefined;
-    std.mem.writeInt(u64, &out_len_le, @as(u64, out.len), .little);
-    var ctx_len_le: [8]u8 = undefined;
-    std.mem.writeInt(u64, &ctx_len_le, @as(u64, context.len), .little);
+    var prefix: [TRANSCRIPT_BUF_LEN]u8 align(@alignOf(usize)) = @splat(0);
+    defer decaf448.wipeAligned(TRANSCRIPT_BUF_LEN, &prefix);
+
+    prefix[0..12].* = DOMAIN_TAG.*;
+    prefix[12..68].* = s_bytes.*;
+    prefix[68..124].* = ordered.lo;
+    prefix[124..180].* = ordered.hi;
+    std.mem.writeInt(u64, prefix[180..188], @as(u64, out.len), .little);
+    std.mem.writeInt(u64, prefix[188..196], @as(u64, context.len), .little);
 
     var shake = Shake256.init(.{});
     defer secureZeroShake(&shake);
 
-    shake.update(DOMAIN_TAG);
-    shake.update(s_bytes);
-    shake.update(&ordered.lo);
-    shake.update(&ordered.hi);
-    shake.update(&out_len_le);
-    shake.update(&ctx_len_le);
+    shake.update(prefix[0..TRANSCRIPT_PREFIX_LEN]);
     if (context.len > 0) {
         shake.update(context);
     }
@@ -303,101 +374,23 @@ noinline fn deriveWithValidatedInputs(
     out: []u8,
 ) Error!void {
     var s_bytes: [56]u8 align(@alignOf(usize)) = undefined;
-    defer secureZeroAligned(&s_bytes);
+    defer decaf448.wipeAligned(56, &s_bytes);
 
     {
         var shared_elem = @call(.never_inline, Element.scalarMul, .{ peer_elem.*, x.* });
-        defer secureZeroElement(&shared_elem);
+        defer shared_elem.zeroize();
         s_bytes = encodeElement(&shared_elem);
     }
-    if (ctIsZero56(&s_bytes)) return error.IdentitySharedSecret;
+    if (@as(bool, @bitCast(decaf448.ctIsZero56Bit(&s_bytes)))) return error.IdentitySharedSecret;
 
     @call(.never_inline, deriveTranscriptKey, .{ &s_bytes, pk_self, peer_pk, context, out });
-}
-
-/// Passes a 32-bit integer through a volatile read barrier so the compiler
-/// cannot recover boolean value ranges or lower bitwise selection into branches.
-inline fn ctBarrierU32(val: u32) u32 {
-    if (@inComptime()) return val;
-    var v: u32 = val;
-    const ptr: *const volatile u32 = &v;
-    return ptr.*;
-}
-
-/// Constant-time check whether a 56-byte canonical encoding is all-zero
-/// (which uniquely encodes the Decaf448 identity element per RFC 9496 §5.3).
-inline fn ctIsZero56(a: *const [56]u8) bool {
-    var acc: u32 = 0;
-    inline for (0..14) |i| {
-        acc |= std.mem.readInt(u32, a[i * 4 ..][0..4], .little);
-    }
-    return ctBarrierU32(acc) == 0;
-}
-
-/// Constant-time 56-byte equality check across 14 `u32` words. Passes the XOR-OR
-/// accumulator through `ctBarrierU32` before comparing against zero so the
-/// compiler cannot emit short-circuit per-chunk branches.
-inline fn ctEql56(a: *const [56]u8, b: *const [56]u8) bool {
-    var diff: u32 = 0;
-    inline for (0..14) |i| {
-        const aw = std.mem.readInt(u32, a[i * 4 ..][0..4], .little);
-        const bw = std.mem.readInt(u32, b[i * 4 ..][0..4], .little);
-        diff |= aw ^ bw;
-    }
-    return ctBarrierU32(diff) == 0;
-}
-
-/// Returns `(lo, hi)` ordered lexicographically by unsigned byte comparison
-/// without data-dependent early exits, branches, or memory lookups.
-///
-/// Unsigned byte-lexicographic order (`a[0]` most significant) matches 14-word
-/// big-endian `u32` integer order: subtracting `b - a` from word 13 down to
-/// word 0 yields `borrow == 1` iff `b < a` (`a > b`).
-fn orderPublicKeys(a: PublicKey, b: PublicKey) struct { lo: PublicKey, hi: PublicKey } {
-    var borrow: u64 = 0;
-    var i: usize = 14;
-    while (i > 0) {
-        i -= 1;
-        const aw: u64 = std.mem.readInt(u32, a[i * 4 ..][0..4], .big);
-        const bw: u64 = std.mem.readInt(u32, b[i * 4 ..][0..4], .big);
-        borrow = (bw -% aw -% borrow) >> 63;
-    }
-
-    // swap == 0xFFFF_FFFF when a > b (borrow == 1); 0x0000_0000 when a <= b (borrow == 0).
-    const swap = ctBarrierU32(0 -% @as(u32, @truncate(borrow)));
-    var lo: PublicKey = undefined;
-    var hi: PublicKey = undefined;
-    inline for (0..14) |j| {
-        const aw = std.mem.readInt(u32, a[j * 4 ..][0..4], .little);
-        const bw = std.mem.readInt(u32, b[j * 4 ..][0..4], .little);
-        const diff = (aw ^ bw) & swap;
-        std.mem.writeInt(u32, lo[j * 4 ..][0..4], aw ^ diff, .little);
-        std.mem.writeInt(u32, hi[j * 4 ..][0..4], bw ^ diff, .little);
-    }
-    return .{ .lo = lo, .hi = hi };
-}
-
-/// Wipes a `usize`-aligned byte array via word-sized volatile stores.
-inline fn secureZeroAligned(buf: []align(@alignOf(usize)) u8) void {
-    if (!@inComptime()) {
-        std.crypto.secureZero(usize, std.mem.bytesAsSlice(usize, buf));
-    }
-}
-
-/// Wipes every byte of an opaque `decaf448.Element` via 32-bit volatile writes.
-inline fn secureZeroElement(elem: *Element) void {
-    if (!@inComptime()) {
-        std.crypto.secureZero(u32, std.mem.bytesAsSlice(u32, std.mem.asBytes(elem)));
-    }
 }
 
 /// Wipes the entire `Shake256` struct (Keccak rate + capacity, absorb buffer,
 /// squeeze buffer, offset, and padding flags) via word-sized volatile writes.
 /// Required because `Shake256.final` only clears `0..rate` of the permutation state.
 inline fn secureZeroShake(shake: *Shake256) void {
-    if (!@inComptime()) {
-        std.crypto.secureZero(usize, std.mem.bytesAsSlice(usize, std.mem.asBytes(shake)));
-    }
+    decaf448.wipeAligned(@sizeOf(Shake256), std.mem.asBytes(shake));
 }
 
 // ============================================================================
@@ -1096,14 +1089,14 @@ test "zeroization wipes KeyPair, Element, and full Shake256 state (rate, capacit
     try testing.expectError(error.InvalidSecretKey, kp.deriveKey(rfc9496_b2, "", &out32));
     try testing.expectError(error.InvalidSecretKey, kp.tweakAdd(scalarFromU8(1)));
 
-    // 2. secureZeroElement wipes every byte of an opaque Element.
+    // 2. Element.zeroize wipes every byte of an opaque Element.
     var elem = Element.scalarMulBase(try Scalar.fromBytesCanonical(deterministicScalarBytes(23, 9, 0x22)));
     var elem_nonzero = false;
     for (std.mem.asBytes(&elem)) |b| {
         if (b != 0) elem_nonzero = true;
     }
     try testing.expect(elem_nonzero);
-    secureZeroElement(&elem);
+    elem.zeroize();
     const elem_bytes: []const volatile u8 = std.mem.asBytes(&elem);
     for (0..elem_bytes.len) |i| {
         try testing.expectEqual(@as(u8, 0), elem_bytes[i]);
@@ -1164,8 +1157,42 @@ test "constant-time taint check with timing_safe classify/declassify" {
     try testing.expectEqual(expected, derived_kp);
 }
 
-test "ctIsZero56, ctEql56, and 14-word orderPublicKeys across all bit, byte, and alignment boundaries" {
-    // 1. Exhaustive single-bit sensitivity across all 448 bit positions and 4 alignments.
+test "decaf448 shared KeyPair interop, ctIsZero56Bit, ctEql56Bit, and orderPublicKeys boundaries" {
+    // 1. Direct decaf448.KeyPair interoperability (fromDecaf / toDecaf / exchangeKeyPair / deriveKeyPair).
+    var dkp_a = try decaf448.KeyPair.fromSeedWide(deterministicSeed(43, 19));
+    defer dkp_a.zeroize();
+    var dkp_b = try decaf448.KeyPair.fromSeedWide(deterministicSeed(71, 103));
+    defer dkp_b.zeroize();
+
+    var kp_a = KeyPair.fromDecaf(dkp_a);
+    defer kp_a.zeroize();
+    var kp_b = Keypair.fromDecaf(dkp_b);
+    defer kp_b.zeroize();
+
+    try kp_a.validate();
+    try testing.expect(kp_a.eql(try KeyPair.fromBytesWide(deterministicSeed(43, 19))));
+    try testing.expect(!kp_a.eql(kp_b));
+    try testing.expect(KeyPair.ctSelect(kp_a, kp_b, 0).eql(kp_a));
+    try testing.expect(KeyPair.ctSelect(kp_a, kp_b, 1).eql(kp_b));
+
+    var sw_a = kp_a;
+    defer sw_a.zeroize();
+    var sw_b = kp_b;
+    defer sw_b.zeroize();
+    KeyPair.ctCondSwap(&sw_a, &sw_b, 1);
+    try testing.expect(sw_a.eql(kp_b) and sw_b.eql(kp_a));
+
+    const expected_shared = try kp_a.exchange(kp_b.public_key, "shared-dkp");
+    try testing.expectEqual(expected_shared, try exchangeKeyPair(&dkp_a, dkp_b.public_key, "shared-dkp"));
+    try testing.expectEqual(expected_shared, try exchangeKeyPair(&dkp_b, dkp_a.public_key, "shared-dkp"));
+
+    var dk_x: [64]u8 = undefined;
+    var dk_d: [64]u8 = undefined;
+    try kp_a.deriveKey(kp_b.public_key, "shared-dkp-64", &dk_x);
+    try deriveKeyPair(&dkp_b, dkp_a.public_key, "shared-dkp-64", &dk_d);
+    try testing.expectEqual(dk_x, dk_d);
+
+    // 2. Exhaustive single-bit sensitivity across all 448 bit positions and 4 alignments.
     var aligned_zero: [64]u8 align(8) = @splat(0);
     var aligned_a: [64]u8 align(8) = undefined;
     var aligned_b: [64]u8 align(8) = undefined;
@@ -1173,23 +1200,23 @@ test "ctIsZero56, ctEql56, and 14-word orderPublicKeys across all bit, byte, and
 
     for (0..4) |offset| {
         const z_ptr: *const [56]u8 = aligned_zero[offset..][0..56];
-        try testing.expect(ctIsZero56(z_ptr));
+        try testing.expectEqual(@as(u1, 1), decaf448.ctIsZero56Bit(z_ptr));
 
         const a_ptr: *const [56]u8 = aligned_a[offset..][0..56];
         @memcpy(aligned_b[offset..][0..56], a_ptr);
         const b_ptr: *[56]u8 = aligned_b[offset..][0..56];
-        try testing.expect(ctEql56(a_ptr, b_ptr));
+        try testing.expectEqual(@as(u1, 1), decaf448.ctEql56Bit(a_ptr, b_ptr));
 
         for (0..56) |byte_idx| {
             for (0..8) |bit_idx| {
                 const mask = @as(u8, 1) << @intCast(bit_idx);
 
                 aligned_zero[offset + byte_idx] = mask;
-                try testing.expect(!ctIsZero56(z_ptr));
+                try testing.expectEqual(@as(u1, 0), decaf448.ctIsZero56Bit(z_ptr));
                 aligned_zero[offset + byte_idx] = 0;
 
                 b_ptr[byte_idx] ^= mask;
-                try testing.expect(!ctEql56(a_ptr, b_ptr));
+                try testing.expectEqual(@as(u1, 0), decaf448.ctEql56Bit(a_ptr, b_ptr));
                 b_ptr[byte_idx] ^= mask;
             }
         }

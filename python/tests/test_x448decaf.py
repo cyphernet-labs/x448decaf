@@ -148,6 +148,15 @@ def test_constants_reexports_and_exception_hierarchy() -> None:
     assert x448decaf.InvalidSecretKeyError is decaf448.InvalidSecretKeyError
     assert x448decaf.InvalidPublicKeyError is decaf448.InvalidPublicKeyError
     assert x448decaf.InvalidTweakError is decaf448.InvalidTweakError
+    assert x448decaf.zeroize is decaf448.zeroize
+    assert x448decaf.ct_eq is decaf448.ct_eq
+    assert x448decaf.ct_is_zero is decaf448.ct_is_zero
+    assert x448decaf.order_public_keys is decaf448.order_public_keys
+    assert x448decaf.Keypair is x448decaf.KeyPair
+    assert x448decaf.SECRET_KEY_LEN == 56
+    assert x448decaf.PUBLIC_KEY_LEN == 56
+    assert x448decaf.TWEAK_LEN == 56
+    assert x448decaf.WIDE_SCALAR_LEN == 112
 
     # Runtime exception hierarchy: X448DecafError inherits from decaf448.Decaf448Error -> ValueError.
     assert issubclass(X448DecafError, Decaf448Error)
@@ -655,3 +664,24 @@ def test_redaction_equality_hashing_and_zeroization() -> None:
         derive_key(sk_tmp, pk_b, 32)
     with pytest.raises(InvalidSecretKeyError):
         KeyPair.from_secret_key(sk_tmp)
+
+    # Interop with decaf448.KeyPair, context managers, and shared decaf448 utilities.
+    dkp = decaf448.KeyPair.from_bytes_wide(deterministic_seed(17, 5))
+    xkp = KeyPair.from_decaf(dkp)
+    assert xkp.to_decaf() == dkp
+    assert xkp == KeyPair.from_hex(dkp.secret_key().to_hex())
+    assert xkp == KeyPair.from_bytes(dkp.secret_key().to_bytes())
+    assert xkp == xkp.clone()
+    assert x448decaf.exchange_keypair(dkp, pk_b, b"dkp") == xkp.exchange(pk_b, b"dkp")
+    assert x448decaf.derive_keypair(dkp, pk_b, 48, b"dkp") == xkp.derive_key(pk_b, 48, b"dkp")
+
+    with KeyPair.from_decaf(dkp) as scoped_kp:
+        with scoped_kp.exchange(pk_b, b"ctx-mgr") as scoped_shared:
+            assert not scoped_shared.is_zero()
+        assert scoped_shared.is_zero()
+    assert repr(scoped_kp) == "KeyPair([ZEROIZED])"
+
+    buf = bytearray(b"\xaa" * 16)
+    x448decaf.zeroize(buf)
+    assert x448decaf.ct_is_zero(buf)
+    assert x448decaf.ct_eq(buf, b"\x00" * 16)

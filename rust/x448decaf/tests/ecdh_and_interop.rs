@@ -5,18 +5,14 @@ use core::ptr;
 
 use decaf448::{Element, Scalar};
 use x448decaf::{
-    DOMAIN_TAG, Error, KeyPair, PublicKey, SHARED_KEY_LEN, SecretKey, SharedKey, Tweak, derive_key,
-    exchange, zeroize,
+    DOMAIN_TAG, Error, KeyPair, Keypair, PUBLIC_KEY_LEN, PublicKey, SECRET_KEY_LEN, SHARED_KEY_LEN,
+    SecretKey, SharedKey, TWEAK_LEN, Tweak, WIDE_SCALAR_LEN, ct_eq, ct_is_zero, derive_key,
+    derive_keypair, exchange, exchange_keypair, order_public_keys, zeroize,
 };
 
 fn decode_hex<const N: usize>(hex: &str) -> [u8; N] {
     let cleaned: String = hex.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    assert_eq!(cleaned.len(), N * 2);
-    let mut out = [0u8; N];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&cleaned[2 * i..2 * i + 2], 16).unwrap();
-    }
-    out
+    decaf448::hex::decode_hex::<N>(&cleaned, false).unwrap()
 }
 
 fn scalar_from_u8(v: u8) -> [u8; 56] {
@@ -118,16 +114,37 @@ fn shared_decaf448_type_identity_and_dual_archive_linking() {
         TypeId::of::<decaf448::PublicKey>()
     );
     assert_eq!(TypeId::of::<Tweak>(), TypeId::of::<decaf448::Tweak>());
+    assert_eq!(TypeId::of::<KeyPair>(), TypeId::of::<Keypair>());
+    assert_eq!(SECRET_KEY_LEN, 56);
+    assert_eq!(PUBLIC_KEY_LEN, 56);
+    assert_eq!(TWEAK_LEN, 56);
+    assert_eq!(WIDE_SCALAR_LEN, 112);
 
-    // Exercise symbols from both `libdecaf448.a` (Scalar, Element, SecretKey, PublicKey, Tweak)
+    // Exercise symbols from both `libdecaf448.a` (Scalar, Element, SecretKey, PublicKey, Tweak, KeyPair)
     // and `libx448decaf.a` (exchange, derive_key, zeroize) in the same binary.
     let s2 = Scalar::from(2u64);
     let s3 = Scalar::from(3u64);
     let sk2 = decaf448::SecretKey::from_scalar(&s2).unwrap();
+    let dkp2 = decaf448::KeyPair::from_secret_key(sk2.clone());
     let pk3 = decaf448::PublicKey::from_element(Element::GENERATOR * &s3).unwrap();
     assert_eq!(pk3.as_bytes(), &decode_hex::<56>(RFC9496_B3_HEX));
 
     let shared = exchange(&sk2, &pk3, b"").unwrap();
+    assert_eq!(shared, exchange_keypair(&dkp2, &pk3, b"").unwrap());
+    let wrapped_kp2 = KeyPair::from(dkp2.clone());
+    assert_eq!(wrapped_kp2.as_decaf448(), &dkp2);
+    assert_eq!(shared, wrapped_kp2.exchange(&pk3, b"").unwrap());
+    let unwrapped_dkp2: decaf448::KeyPair = wrapped_kp2.into();
+    assert_eq!(unwrapped_dkp2, dkp2);
+
+    let mut dk_buf = [0u8; 32];
+    derive_keypair(&dkp2, &pk3, b"", &mut dk_buf).unwrap();
+    assert!(ct_eq(&dk_buf, shared.as_bytes()));
+    assert!(!ct_is_zero(&dk_buf));
+    let (lo, hi) = order_public_keys(dkp2.public_key(), &pk3);
+    assert_eq!(lo, pk3);
+    assert_eq!(hi, *dkp2.public_key());
+
     assert_eq!(
         shared.as_bytes(),
         &decode_hex::<32>("a6774ed1479e7cefaa8b01d1e1c730916a3d7e75b05612c6d5b427473082c7d9")

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::str::FromStr;
+
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -9,6 +11,7 @@ use x448decaf::{self as core_x448, decaf448 as core_decaf};
 static DECAF448_SECRET_KEY: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static DECAF448_PUBLIC_KEY: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static DECAF448_TWEAK: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static DECAF448_KEY_PAIR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
 static DECAF448_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static DECAF448_INVALID_SECRET_KEY_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
@@ -29,6 +32,10 @@ fn decaf448_public_key_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
 
 fn decaf448_tweak_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
     DECAF448_TWEAK.import(py, "decaf448", "Tweak")
+}
+
+fn decaf448_key_pair_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
+    DECAF448_KEY_PAIR.import(py, "decaf448", "KeyPair")
 }
 
 fn decaf448_error_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
@@ -291,6 +298,25 @@ fn extract_tweak(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<core_x448::
     }
 }
 
+fn extract_decaf_key_pair(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<core_x448::SecretKey> {
+    if let Ok(kp) = obj.cast::<KeyPair>() {
+        return Ok(kp.borrow().inner(py)?.secret_key().clone());
+    }
+    let dkp_cls = decaf448_key_pair_type(py)?;
+    if obj.is_instance(dkp_cls)? {
+        let sk_obj = obj.call_method0("secret_key")?;
+        let py_bytes = sk_obj.call_method0("to_bytes")?.cast_into::<PyBytes>()?;
+        return core_x448::SecretKey::from_slice(py_bytes.as_bytes())
+            .map_err(|e| map_decaf_domain_error(py, e, invalid_seckey_err));
+    }
+    Err(PyTypeError::new_err(
+        "expected a decaf448.KeyPair or x448decaf.KeyPair instance",
+    ))
+}
+
 fn extract_output_length(py: Python<'_>, length: &Bound<'_, PyInt>) -> PyResult<usize> {
     if length.le(0i32)? {
         return Err(x448_err(
@@ -353,6 +379,19 @@ impl SharedKey {
         self.0.zeroize();
     }
 
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &mut self,
+        _exc_type: &Bound<'_, PyAny>,
+        _exc_val: &Bound<'_, PyAny>,
+        _exc_tb: &Bound<'_, PyAny>,
+    ) {
+        self.zeroize();
+    }
+
     fn __bytes__<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         self.to_bytes(py)
     }
@@ -395,6 +434,28 @@ impl KeyPair {
         Ok(Self(Some(core_x448::KeyPair::from_secret_key(secret))))
     }
 
+    /// Constructs a `KeyPair` from a `decaf448.KeyPair` or `x448decaf.KeyPair`.
+    #[classmethod]
+    fn from_decaf(cls: &Bound<'_, PyType>, kp: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let py = cls.py();
+        let secret = extract_decaf_key_pair(py, kp)?;
+        Ok(Self(Some(core_x448::KeyPair::from_secret_key(secret))))
+    }
+
+    /// Validates 56 canonical secret key bytes and derives the paired `PublicKey`.
+    #[classmethod]
+    fn from_bytes(cls: &Bound<'_, PyType>, data: BytesLikeArg<'_>) -> PyResult<Self> {
+        let py = cls.py();
+        core_x448::KeyPair::from_slice(data.as_bytes())
+            .map(|kp| Self(Some(kp)))
+            .map_err(|err| match err {
+                core_x448::Error::Decaf448(decaf_err) => {
+                    map_decaf_domain_error(py, decaf_err, invalid_seckey_err)
+                }
+                other => map_x448_error(py, other),
+            })
+    }
+
     /// Derives a `KeyPair` by reducing 112 uniform bytes modulo `l`
     /// (RFC 9496 Section 5.4 wide scalar reduction).
     #[classmethod]
@@ -408,6 +469,32 @@ impl KeyPair {
                 }
                 other => map_x448_error(py, other),
             })
+    }
+
+    /// Alias for `KeyPair.from_bytes_wide` matching `decaf448.KeyPair`.
+    #[classmethod]
+    fn from_wide_bytes(cls: &Bound<'_, PyType>, data: BytesLikeArg<'_>) -> PyResult<Self> {
+        Self::from_bytes_wide(cls, data)
+    }
+
+    /// Parses a 112-character hex secret key and derives the paired `PublicKey`.
+    #[classmethod]
+    fn from_hex(cls: &Bound<'_, PyType>, hex_str: &str) -> PyResult<Self> {
+        let py = cls.py();
+        core_x448::KeyPair::from_str(hex_str)
+            .map(|kp| Self(Some(kp)))
+            .map_err(|err| match err {
+                core_x448::Error::Decaf448(decaf_err) => {
+                    map_decaf_domain_error(py, decaf_err, invalid_seckey_err)
+                }
+                other => map_x448_error(py, other),
+            })
+    }
+
+    /// Converts this key pair into a shared `decaf448.KeyPair`.
+    fn to_decaf<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let sk = self.secret_key(py)?;
+        sk.call_method0("key_pair")
     }
 
     /// Returns a `decaf448.SecretKey` copy of this key pair's secret key.
@@ -467,17 +554,31 @@ impl KeyPair {
             .map_err(|err| map_x448_error(py, err))
     }
 
+    /// Returns an independent copy of this key pair.
+    fn clone(&self, py: Python<'_>) -> PyResult<Self> {
+        Ok(Self(Some(self.inner(py)?.clone())))
+    }
+
     /// Explicitly wipes this key pair's secret material in memory.
     ///
+    /// Dropping `self.0` in place invokes `decaf448::SecretKey::drop` directly
+    /// on the underlying storage without extra copies or curve operations.
     /// Subsequent operations on the zeroized `KeyPair` raise `InvalidSecretKeyError`.
     fn zeroize(&mut self) {
-        if self.0.is_some() {
-            let placeholder_sk = core_decaf::SecretKey::from_scalar(&core_decaf::Scalar::ONE)
-                .expect("Scalar::ONE is a valid SecretKey");
-            let placeholder = core_x448::KeyPair::from_secret_key(placeholder_sk);
-            self.0 = Some(placeholder);
-            self.0 = None;
-        }
+        self.0 = None;
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &mut self,
+        _exc_type: &Bound<'_, PyAny>,
+        _exc_val: &Bound<'_, PyAny>,
+        _exc_tb: &Bound<'_, PyAny>,
+    ) {
+        self.zeroize();
     }
 
     fn __repr__(&self) -> &'static str {
@@ -537,6 +638,40 @@ fn derive_key<'py>(
     derive_key_bytes(py, &secret, &pk, out_len, context.as_bytes())
 }
 
+/// Performs a symmetric `x448decaf-v1` key exchange directly on a `decaf448.KeyPair`
+/// or `x448decaf.KeyPair` and returns a 32-byte `SharedKey`.
+#[pyfunction]
+#[pyo3(signature = (kp, peer_pk, context = BytesLikeArg::empty()))]
+fn exchange_keypair<'py>(
+    py: Python<'py>,
+    kp: &Bound<'py, PyAny>,
+    peer_pk: &Bound<'py, PyAny>,
+    context: BytesLikeArg<'py>,
+) -> PyResult<SharedKey> {
+    let secret = extract_decaf_key_pair(py, kp)?;
+    let pk = extract_public_key(py, peer_pk)?;
+    core_x448::exchange(&secret, &pk, context.as_bytes())
+        .map(SharedKey)
+        .map_err(|err| map_x448_error(py, err))
+}
+
+/// Performs a symmetric `x448decaf-v1` key derivation directly on a `decaf448.KeyPair`
+/// or `x448decaf.KeyPair`.
+#[pyfunction]
+#[pyo3(signature = (kp, peer_pk, length, context = BytesLikeArg::empty()))]
+fn derive_keypair<'py>(
+    py: Python<'py>,
+    kp: &Bound<'py, PyAny>,
+    peer_pk: &Bound<'py, PyAny>,
+    length: &Bound<'py, PyInt>,
+    context: BytesLikeArg<'py>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let secret = extract_decaf_key_pair(py, kp)?;
+    let pk = extract_public_key(py, peer_pk)?;
+    let out_len = extract_output_length(py, length)?;
+    derive_key_bytes(py, &secret, &pk, out_len, context.as_bytes())
+}
+
 #[pymodule]
 fn _x448decaf(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
@@ -550,6 +685,8 @@ fn _x448decaf(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(exchange, m)?)?;
     m.add_function(wrap_pyfunction!(derive_key, m)?)?;
+    m.add_function(wrap_pyfunction!(exchange_keypair, m)?)?;
+    m.add_function(wrap_pyfunction!(derive_keypair, m)?)?;
 
     Ok(())
 }

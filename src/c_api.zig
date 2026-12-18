@@ -155,13 +155,13 @@ pub export fn x448decaf_derive_key(
 // Constant-Time Memory Wiping
 // ============================================================================
 
-/// Overwrites `len` bytes starting at `ptr` with zeros via `secureZero`.
+/// Overwrites `len` bytes starting at `ptr` with zeros via `decaf448.zeroize`.
 /// Safe no-op when `ptr == null` or `len == 0`.
 pub export fn x448decaf_zeroize(ptr: ?*anyopaque, len: usize) callconv(.c) void {
     const raw = ptr orelse return;
     if (len == 0) return;
     const bytes: [*]u8 = @ptrCast(raw);
-    std.crypto.secureZero(u8, bytes[0..len]);
+    root.zeroize(bytes[0..len]);
 }
 
 // ============================================================================

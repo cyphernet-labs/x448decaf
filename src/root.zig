@@ -14,8 +14,10 @@
 //!   `libx448decaf.a` without symbol collisions.
 
 const std = @import("std");
-const decaf448 = @import("decaf448");
 const x448 = @import("x448.zig");
+
+/// Underlying RFC 9496 Decaf448 math, key, and constant-time primitives (`decaf448`).
+pub const decaf448 = @import("decaf448");
 
 /// Domain separation tag absorbed as the prefix of every `x448decaf-v1` transcript.
 pub const DOMAIN_TAG = x448.DOMAIN_TAG;
@@ -32,6 +34,9 @@ pub const PublicKey = decaf448.PublicKey;
 /// Canonical 56-byte little-endian additive tweak encoding a scalar in `[0, l - 1]`.
 pub const Tweak = decaf448.Tweak;
 
+/// Canonical lexicographically ordered pair of Decaf448 public keys (`lo <= hi`).
+pub const OrderedPublicKeys = decaf448.OrderedPublicKeys;
+
 /// Default 32-byte derived symmetric shared key returned by `exchange`.
 pub const SharedKey = x448.SharedKey;
 
@@ -41,11 +46,23 @@ pub const Error = x448.Error;
 /// Validated Decaf448 key pair caching `public_key = derivePublicKey(secret_key)`.
 pub const KeyPair = x448.KeyPair;
 
+/// Naming alias matching `decaf448.Keypair` and `schnorr448.Keypair`.
+pub const Keypair = x448.Keypair;
+
 /// Performs a symmetric `x448decaf-v1` key exchange and returns a 32-byte `SharedKey`.
 pub const exchange = x448.exchange;
 
 /// Performs a symmetric `x448decaf-v1` key exchange and fills `out` (`out.len >= 1`).
 pub const deriveKey = x448.deriveKey;
+
+/// Performs a symmetric `x448decaf-v1` key exchange directly on a `decaf448.KeyPair`.
+pub const exchangeKeyPair = x448.exchangeKeyPair;
+
+/// Performs a symmetric `x448decaf-v1` key derivation directly on a `decaf448.KeyPair`.
+pub const deriveKeyPair = x448.deriveKeyPair;
+
+/// Branchlessly orders two 56-byte public keys in ascending unsigned byte order.
+pub const orderPublicKeys = decaf448.orderPublicKeys;
 
 /// Securely wipes all bytes in `buf` using volatile writes so the compiler
 /// cannot optimize away cleanup of sensitive key material.

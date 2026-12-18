@@ -32,6 +32,8 @@ extern fn ct_zig_kp_from_seckey(out: *CtKeyPair, sk: *const [56]u8) callconv(.c)
 extern fn ct_zig_kp_from_seed_wide(out: *CtKeyPair, seed: *const [112]u8) callconv(.c) c_int;
 extern fn ct_zig_kp_tweak_add(out: *CtKeyPair, kp_in: *const CtKeyPair, tweak: *const [56]u8) callconv(.c) c_int;
 extern fn ct_zig_kp_exchange(out: *[32]u8, kp_in: *const CtKeyPair, peer_pk: *const [56]u8, ctx_ptr: [*]const u8, ctx_len: usize) callconv(.c) c_int;
+extern fn ct_zig_decaf_kp_exchange(out: *[32]u8, kp_in: *const CtKeyPair, peer_pk: *const [56]u8, ctx_ptr: [*]const u8, ctx_len: usize) callconv(.c) c_int;
+extern fn ct_zig_kp_validate_and_ops(out: *CtKeyPair, kp_a_in: *const CtKeyPair, kp_b_in: *const CtKeyPair, cond: u8) callconv(.c) c_int;
 extern fn ct_zig_kp_derive_key(out_ptr: [*]u8, out_len: usize, kp_in: *const CtKeyPair, peer_pk: *const [56]u8, ctx_ptr: [*]const u8, ctx_len: usize) callconv(.c) c_int;
 extern fn ct_zig_exchange(out: *[32]u8, sk: *const [56]u8, peer_pk: *const [56]u8, ctx_ptr: [*]const u8, ctx_len: usize) callconv(.c) c_int;
 extern fn ct_zig_derive_key(out_ptr: [*]u8, out_len: usize, sk: *const [56]u8, peer_pk: *const [56]u8, ctx_ptr: [*]const u8, ctx_len: usize) callconv(.c) c_int;
@@ -100,7 +102,9 @@ var g_peer_pk: x448decaf.PublicKey = @splat(0);
 var g_tweak: x448decaf.Tweak = @splat(0);
 var g_wide: [112]u8 = @splat(0);
 var g_kp: CtKeyPair = .{ .secret_key = @splat(0), .public_key = @splat(0) };
+var g_kp2: CtKeyPair = .{ .secret_key = @splat(0), .public_key = @splat(0) };
 var g_out_kp: CtKeyPair = .{ .secret_key = @splat(0), .public_key = @splat(0) };
+var g_cond: u8 = 0;
 var g_tampered_pk: [56]u8 = @splat(0);
 var g_shared: x448decaf.SharedKey = @splat(0);
 var g_out150: [150]u8 = @splat(0);
@@ -302,7 +306,7 @@ pub export fn main() callconv(.c) c_int {
         emit("kp_tweak_add", i, rc, &g_out_kp.public_key);
     }
 
-    // 4. KeyPair.exchange (pure Zig, cached public key verification + ECDH + KDF)
+    // 4. KeyPair.exchange & exchangeKeyPair (pure Zig, cached pk check + ECDH + KDF)
     for (0..N_SECRETS) |i| {
         copyBytes(&g_kp.secret_key, &keypairs[i].secret_key);
         copyBytes(&g_kp.public_key, &keypairs[i].public_key);
@@ -310,6 +314,26 @@ pub export fn main() callconv(.c) c_int {
         const rc = ct_zig_kp_exchange(&g_shared, &g_kp, &g_peer_pk, &g_ctx32, g_ctx32.len);
         ctTraceEnd();
         emit("kp_exchange", i, rc, &g_shared);
+    }
+    for (0..N_SECRETS) |i| {
+        copyBytes(&g_kp.secret_key, &keypairs[i].secret_key);
+        copyBytes(&g_kp.public_key, &keypairs[i].public_key);
+        ctTraceBegin();
+        const rc = ct_zig_decaf_kp_exchange(&g_shared, &g_kp, &g_peer_pk, &g_ctx32, g_ctx32.len);
+        ctTraceEnd();
+        emit("decaf_kp_exchange", i, rc, &g_shared);
+    }
+    for (0..N_SECRETS) |i| {
+        copyBytes(&g_kp.secret_key, &keypairs[i].secret_key);
+        copyBytes(&g_kp.public_key, &keypairs[i].public_key);
+        const j = (i + 1) % N_SECRETS;
+        copyBytes(&g_kp2.secret_key, &keypairs[j].secret_key);
+        copyBytes(&g_kp2.public_key, &keypairs[j].public_key);
+        g_cond = @truncate(i & 1);
+        ctTraceBegin();
+        const rc = ct_zig_kp_validate_and_ops(&g_out_kp, &g_kp, &g_kp2, g_cond);
+        ctTraceEnd();
+        emit("kp_validate_ops", i, rc, &g_out_kp.public_key);
     }
 
     // 5. KeyPair.exchange with tampered cached public key (prefix-mismatch oracle check)

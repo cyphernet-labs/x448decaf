@@ -93,6 +93,44 @@ pub export fn ct_zig_derive_key(
     return 0;
 }
 
+pub export fn ct_zig_decaf_kp_exchange(
+    out: *[32]u8,
+    kp_in: *const CtKeyPair,
+    peer_pk: *const [56]u8,
+    ctx_ptr: [*]const u8,
+    ctx_len: usize,
+) callconv(.c) c_int {
+    const dkp: x448decaf.decaf448.KeyPair = .{
+        .secret_key = kp_in.secret_key,
+        .public_key = kp_in.public_key,
+    };
+    out.* = x448decaf.exchangeKeyPair(&dkp, peer_pk.*, ctx_ptr[0..ctx_len]) catch return -1;
+    return 0;
+}
+
+pub export fn ct_zig_kp_validate_and_ops(
+    out: *CtKeyPair,
+    kp_a_in: *const CtKeyPair,
+    kp_b_in: *const CtKeyPair,
+    cond: u8,
+) callconv(.c) c_int {
+    var a: x448decaf.KeyPair = .{
+        .secret_key = kp_a_in.secret_key,
+        .public_key = kp_a_in.public_key,
+    };
+    var b: x448decaf.KeyPair = .{
+        .secret_key = kp_b_in.secret_key,
+        .public_key = kp_b_in.public_key,
+    };
+    a.validate() catch return -1;
+    const eq_bit: u1 = @bitCast(a.eql(b));
+    const sel = x448decaf.KeyPair.ctSelect(a, b, @as(u1, @truncate(cond)) ^ eq_bit);
+    x448decaf.KeyPair.ctCondSwap(&a, &b, @truncate(cond));
+    out.secret_key = sel.secret_key;
+    out.public_key = a.public_key;
+    return 0;
+}
+
 pub export fn ct_zig_kp_zeroize(kp_ptr: *CtKeyPair) callconv(.c) void {
     var kp: x448decaf.KeyPair = .{
         .secret_key = kp_ptr.secret_key,
