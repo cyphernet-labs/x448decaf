@@ -1,0 +1,73 @@
+//! Example downstream Gig 0.2 client demonstrating **X448-Decaf (`x448decaf-v1`)**
+//! with:
+//!   1. Affine `.wipe_on_drop` `KeyPair`, `Tweak`, and `SharedKey` ownership (`F11`).
+//!   2. Lock-free read-only secret sharing via `freeze(move ...)` (`F10` auto-borrow).
+//!   3. Concurrent 2-task `exchangeIo` (`x * G` and `x * Q` in `scope(io)`) and
+//!      4-peer `exchangeBatchFixed` + lexical `region` KDF across both cooperative
+//!      stackful fibers (`std.Io.FiberBackend`) and OS threads (`std.Io.Threaded`).
+//!
+//! Run on Linux x86_64:
+//!   gig run -Werror -target x86_64-linux \
+//!     --dep x448decaf \
+//!     -Mroot=gig/examples/concurrent_ecdh.gig \
+//!     --dep decaf448 \
+//!     -Mx448decaf=gig/src/root.gig \
+//!     -Mdecaf448=../decaf448/gig/src/root.gig
+
+const builtin = @import("builtin");
+const std = @import("std");
+const x448decaf = @import("x448decaf");
+const KeyPair = x448decaf.KeyPair;
+const PublicKey = x448decaf.PublicKey;
+const Tweak = x448decaf.Tweak;
+
+fn runEcdhSession(io: std.Io) !void {
+    // 1. Alice & Bob construct affine `.wipe_on_drop` KeyPairs from 112B seeds.
+    const alice_seed: [112]u8 = .{ 0xA1, ..@splat(0x17) };
+    const bob_seed: [112]u8 = .{ 0xB2, ..@splat(0x29) };
+    const raw_alice = try KeyPair.fromSeedWide(alice_seed);
+    const bob = try KeyPair.fromSeedWide(bob_seed);
+    const alice_pk = raw_alice.publicKey();
+
+    // 2. Concurrent `exchangeIo` derives `x * G` and `x * Q` in parallel inside `scope(io)`.
+    const shared_ab = try x448decaf.exchangeIo(raw_alice.secretKey(), bob.publicKey(), "session-v1", io);
+    const shared_ba = try x448decaf.exchangeKeyPairIo(&bob, alice_pk, "session-v1", io);
+    std.debug.assert(shared_ab.ctEql(&shared_ba));
+
+    // 3. Homomorphic additive key tweaking commutes with `x448decaf-v1`.
+    const tweak = Tweak.fromBytesWide(.{ 0x55, ..@splat(0x03) });
+    const alice_tw = try raw_alice.tweakAdd(&tweak);
+    const alice_pk_tw = try alice_pk.tweakAddIo(&tweak, io);
+    const tw_ab = try x448decaf.exchangeKeyPairIo(&alice_tw, bob.publicKey(), "tweaked-v1", io);
+    const tw_ba = try x448decaf.exchangeKeyPairIo(&bob, alice_pk_tw, "tweaked-v1", io);
+    std.debug.assert(tw_ab.ctEql(&tw_ba));
+
+    // 4. Freeze Alice's KeyPair and fan out 4 concurrent peer exchanges in `scope(io)`.
+    const frozen_alice = freeze(move raw_alice);
+    const peers: [4]PublicKey = for (0..4) |i| blk: {
+        const pkp = try KeyPair.fromSeedWide(.{ @truncate(i + 1), ..@splat(0x77) });
+        break :blk pkp.publicKey();
+    };
+    const batch = try x448decaf.exchangeKeyPairBatchFixed(4, io, frozen_alice, peers, "mesh-v1");
+    std.debug.assert(!std.mem.eql(u8, &batch[0], &batch[1]));
+}
+
+pub fn main() !void {
+    _ = &runEcdhSession;
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        const fb = std.Io.FiberBackend.init();
+        defer fb.deinit();
+        try runEcdhSession(fb.io());
+
+        const th = std.Io.Threaded.init();
+        defer th.deinit();
+        try runEcdhSession(th.io());
+    } else {
+        const a = try KeyPair.fromSeedWide(.{ 1, ..@splat(2) });
+        const b = try KeyPair.fromSeedWide(.{ 3, ..@splat(4) });
+        const sab = try x448decaf.exchangeKeyPair(&a, b.publicKey(), "portable");
+        const sba = try x448decaf.exchangeKeyPair(&b, a.publicKey(), "portable");
+        std.debug.assert(sab.ctEql(&sba));
+    }
+    std.debug.writeStdout("x448decaf-gig-concurrent-ecdh-ok\n");
+}

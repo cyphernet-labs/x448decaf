@@ -1,0 +1,170 @@
+//! Structured concurrency (`scope`, `spawn`, aggregate `join`, `std.Io.reduceWaves`)
+//! and stackful coroutine (`std.Io`) batch key-exchange operations for
+//! **X448-Decaf (`x448decaf-v1`)** in pure safe Gig 0.2.
+//!
+//! All batch operations run unchanged across both `std.Io.FiberBackend`
+//! (cooperative stackful coroutines) and `std.Io.Threaded` (parallel OS threads),
+//! sharing secret keys lock-free via Gig 0.2 `frozen` deep immutability (`F10`).
+
+const std = @import("std");
+const decaf448 = @import("decaf448");
+const x448 = @import("x448.gig");
+const SecretKey = x448.SecretKey;
+const PublicKey = x448.PublicKey;
+const KeyPair = x448.KeyPair;
+const SharedKeyBytes = x448.SharedKeyBytes;
+const Error = x448.Error;
+
+fn exchangeKeyPairOneIo(
+    kp: frozen KeyPair,
+    peer_pk: PublicKey,
+    context: []u8,
+    io: std.Io,
+) (Error || std.Io.Cancelable)!SharedKeyBytes {
+    const sk = try x448.exchangeKeyPairIo(&kp, peer_pk, context, io);
+    return sk.toBytes();
+}
+
+/// Concurrently performs `N` `x448decaf-v1` key exchanges against `peer_pks`
+/// using a `frozen SecretKey` (`freeze(move sk)`) inside `scope(io)` with zero
+/// heap allocation.
+///
+/// Pre-derives `pk_self = sk * G` once, then spawns `N` concurrent `S_i = sk * Q_i`
+/// tasks via `KeyPair` so each peer exchange performs only 1 variable-base scalar mul!
+pub fn exchangeBatchFixed(
+    comptime N: usize,
+    io: std.Io,
+    sk: frozen SecretKey,
+    peer_pks: [N]PublicKey,
+    context: []u8,
+) (Error || std.Io.Cancelable)![N]SharedKeyBytes {
+    try io.checkCancel();
+    if (N == 0) return .{};
+    const kp = freeze(try KeyPair.fromSecretKeyIo(try SecretKey.fromBytes(sk.toBytes()), io));
+    return exchangeKeyPairBatchFixed(N, io, kp, peer_pks, context);
+}
+
+/// Concurrently performs `N` `x448decaf-v1` key exchanges using a `frozen KeyPair`
+/// (`freeze(move kp)`) across `scope(io)` coroutines or OS threads.
+pub fn exchangeKeyPairBatchFixed(
+    comptime N: usize,
+    io: std.Io,
+    kp: frozen KeyPair,
+    peer_pks: [N]PublicKey,
+    context: []u8,
+) (Error || std.Io.Cancelable)![N]SharedKeyBytes {
+    try io.checkCancel();
+    if (N == 0) return .{};
+    if (N == 1) return .{try exchangeKeyPairOneIo(kp, peer_pks[0], context, io)};
+    if (N <= 256) {
+        return scope(io) batch: {
+            break :batch try join (for (peer_pks) |peer|
+                spawn exchangeKeyPairOneIo(kp, peer, context, io));
+        };
+    }
+    const mid = N / 2;
+    const left_out, const right_out = scope(io) split: {
+        break :split try join .{
+            spawn exchangeKeyPairBatchFixed(mid, io, kp, peer_pks[0..mid].*, context),
+            spawn exchangeKeyPairBatchFixed(N - mid, io, kp, peer_pks[mid..N].*, context),
+        };
+    };
+    return .{ ..left_out, ..right_out };
+}
+
+/// Concurrently performs a dynamic batch of `x448decaf-v1` key exchanges in
+/// bounded 4-task `scope(io)` waves, returning an affine `unique OwnedSlice`.
+pub fn exchangeBatchAlloc(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    sk: frozen SecretKey,
+    peer_pks: []PublicKey,
+    context: []u8,
+) (Error || error{OutOfMemory} || std.Io.Cancelable)!unique std.mem.OwnedSlice(SharedKeyBytes) {
+    try io.checkCancel();
+    const kp = freeze(try KeyPair.fromSecretKeyIo(try SecretKey.fromBytes(sk.toBytes()), io));
+    var out = try alloc.alloc(SharedKeyBytes, peer_pks.len, @splat(0));
+    var offset: usize = 0;
+    while (offset + 4 <= peer_pks.len) : (offset += 4) {
+        const batch_in: [4]PublicKey = for (0..4) |k| peer_pks[offset + k];
+        const batch_out = exchangeKeyPairBatchFixed(4, io, kp, batch_in, context) catch |err| {
+            alloc.free(SharedKeyBytes, move out);
+            return err;
+        };
+        out = (move out).setSlice(offset, &batch_out);
+    }
+    while (offset < peer_pks.len) : (offset += 1) {
+        const shared = exchangeKeyPairOneIo(kp, peer_pks[offset], context, io) catch |err| {
+            alloc.free(SharedKeyBytes, move out);
+            return err;
+        };
+        out = (move out).set(offset, shared);
+    }
+    return move out;
+}
+
+/// Concurrently performs a dynamic batch of `x448decaf-v1` key exchanges into a
+/// lexical `region` (`std.lang.Region`).
+pub fn exchangeBatchRegion(
+    r: std.lang.Region,
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    sk: frozen SecretKey,
+    peer_pks: []PublicKey,
+    context: []u8,
+) region(r) (Error || error{OutOfMemory} || std.Io.Cancelable)![]SharedKeyBytes {
+    const owned = try exchangeBatchAlloc(alloc, io, sk, peer_pks, context);
+    defer alloc.free(SharedKeyBytes, move owned);
+    return r.dupe(SharedKeyBytes, owned.asSlice());
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+const builtin = @import("builtin");
+const testing = std.testing;
+
+fn runBatchEcdhSuite(io: std.Io) !void {
+    const raw_hub = try SecretKey.fromBytesWide(.{ 0x99, ..@splat(0x42) });
+    const hub_pk = raw_hub.publicKey();
+    const hub_sk = freeze(move raw_hub);
+
+    const peer_sks: [5][56]u8 = for (0..5) |i| decaf448.Scalar.fromU64(@intCast((i + 2) * 13)).toBytes();
+    const peer_pks: [5]PublicKey = for (peer_sks) |psk|
+        try PublicKey.fromBytes(try decaf448.derivePublicKey(psk));
+
+    // 1. Fixed-size zero-alloc batch exchange (4 peers in parallel).
+    const fixed_4 = try exchangeBatchFixed(4, io, hub_sk, peer_pks[0..4].*, "hub-spoke-v1");
+    for (0..4) |i| {
+        const spoke_shared = try x448.exchangeBytes(peer_sks[i], hub_pk.toBytes(), "hub-spoke-v1");
+        try testing.expectEqual(spoke_shared, fixed_4[i]);
+    }
+
+    // 2. Dynamic heap + lexical region batch exchange (5 peers = 4-wave + 1 tail).
+    const alloc = std.heap.page_allocator;
+    region ecdh_reg {
+        const all_5 = try exchangeBatchRegion(ecdh_reg, alloc, io, hub_sk, &peer_pks, "hub-spoke-v1");
+        try testing.expectEqual(@as(usize, 5), all_5.len);
+        for (0..5) |i| {
+            const spoke_shared = try x448.exchangeBytes(peer_sks[i], hub_pk.toBytes(), "hub-spoke-v1");
+            try testing.expectEqual(spoke_shared, all_5[i]);
+        }
+    }
+}
+
+test "concurrent batch ECDH over stackful FiberBackend and parallel Io.Threaded" {
+    _ = &runBatchEcdhSuite;
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) {
+        return;
+    }
+
+    const fb = std.Io.FiberBackend.init();
+    defer fb.deinit();
+    try runBatchEcdhSuite(fb.io());
+    try testing.expect(fb.yieldCount() > 0);
+
+    const th = std.Io.Threaded.init();
+    defer th.deinit();
+    try runBatchEcdhSuite(th.io());
+}

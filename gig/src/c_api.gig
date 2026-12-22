@@ -1,0 +1,185 @@
+//! Freestanding C ABI layer (`callconv(.c)`) for **X448-Decaf (`x448decaf-v1`)**
+//! written in memory-safe Gig 0.2.
+//!
+//! Exports strictly the 3 `x448decaf_*` functions declared in `gig/include/x448decaf.h`
+//! for `libx448decaf.a` with zero `libc` dependency, zero dynamic memory allocation,
+//! zero `u128`, and zero `decaf448_*` symbol exports so `libx448decaf.a` links
+//! cleanly alongside `libdecaf448.a`.
+
+const std = @import("std");
+const decaf448 = @import("decaf448");
+const x448 = @import("x448.gig");
+
+// ============================================================================
+// Constants & Status Codes (matching `gig/include/x448decaf.h`)
+// ============================================================================
+
+pub const X448DECAF_SHARED_KEY_LEN: usize = x448.SHARED_KEY_LEN;
+
+pub const X448DECAF_OK: c_int = 0;
+pub const X448DECAF_ERR_NULL_PTR: c_int = -1;
+pub const X448DECAF_ERR_INVALID_SECRET_KEY: c_int = -2;
+pub const X448DECAF_ERR_INVALID_PUBLIC_KEY: c_int = -3;
+pub const X448DECAF_ERR_INVALID_OUTPUT_LEN: c_int = -4;
+pub const X448DECAF_ERR_IDENTITY_SECRET: c_int = -5;
+
+// ============================================================================
+// C ABI Wrapper Structs (matching `decaf448.h` & `x448decaf.h`)
+// ============================================================================
+
+pub const Decaf448Seckey = extern struct { bytes: [56]u8 };
+pub const Decaf448Pubkey = extern struct { bytes: [56]u8 };
+pub const X448DecafSharedKey = extern struct { bytes: [32]u8 };
+
+comptime {
+    std.debug.assert(X448DECAF_SHARED_KEY_LEN == 32);
+    std.debug.assert(@sizeOf(Decaf448Seckey) == 56 and @alignOf(Decaf448Seckey) == 1);
+    std.debug.assert(@sizeOf(Decaf448Pubkey) == 56 and @alignOf(Decaf448Pubkey) == 1);
+    std.debug.assert(@sizeOf(X448DecafSharedKey) == 32 and @alignOf(X448DecafSharedKey) == 1);
+}
+
+fn statusFromError(err: x448.Error) c_int {
+    return switch (err) {
+        error.InvalidSecretKey => X448DECAF_ERR_INVALID_SECRET_KEY,
+        error.InvalidPublicKey => X448DECAF_ERR_INVALID_PUBLIC_KEY,
+        error.InvalidOutputLength => X448DECAF_ERR_INVALID_OUTPUT_LEN,
+        error.IdentitySharedSecret => X448DECAF_ERR_IDENTITY_SECRET,
+    };
+}
+
+unsafe fn deriveKeyImpl(
+    out: ?[*]raw u8,
+    out_len: usize,
+    sk: ?*raw const Decaf448Seckey,
+    peer_pk: ?*raw const Decaf448Pubkey,
+    context: ?[*]raw const u8,
+    context_len: usize,
+) c_int {
+    const out_ptr = out orelse return X448DECAF_ERR_NULL_PTR;
+    const sk_ptr = sk orelse return X448DECAF_ERR_NULL_PTR;
+    const pk_ptr = peer_pk orelse return X448DECAF_ERR_NULL_PTR;
+    const ctx_slice: []u8 = if (context_len == 0)
+        ""
+    else if (context) |ctx_ptr|
+        ctx_ptr[0..context_len]
+    else
+        return X448DECAF_ERR_NULL_PTR;
+
+    if (out_len == 0) return X448DECAF_ERR_INVALID_OUTPUT_LEN;
+
+    const sk_copy: [56]u8 = sk_ptr.bytes;
+    const pk_copy: [56]u8 = pk_ptr.bytes;
+    x448.deriveKeyRaw(out_ptr, out_len, &sk_copy, &pk_copy, ctx_slice) catch |err| {
+        return statusFromError(err);
+    };
+    return X448DECAF_OK;
+}
+
+/// Perform a symmetric `x448decaf-v1` key exchange and write a 32-byte derived
+/// shared key to `out`.
+pub unsafe export fn x448decaf_exchange(
+    out: ?*raw X448DecafSharedKey,
+    sk: ?*raw const Decaf448Seckey,
+    peer_pk: ?*raw const Decaf448Pubkey,
+    context: ?[*]raw const u8,
+    context_len: usize,
+) callconv(.c) c_int {
+    const out_ptr = out orelse return X448DECAF_ERR_NULL_PTR;
+    const out_bytes: [*]raw u8 = @ptrCast(out_ptr);
+    return deriveKeyImpl(out_bytes, X448DECAF_SHARED_KEY_LEN, sk, peer_pk, context, context_len);
+}
+
+/// Perform a symmetric `x448decaf-v1` key exchange and write `out_len` bytes
+/// (`out_len >= 1`) of domain-separated SHAKE256 key material to `out`.
+pub unsafe export fn x448decaf_derive_key(
+    out: ?[*]raw u8,
+    out_len: usize,
+    sk: ?*raw const Decaf448Seckey,
+    peer_pk: ?*raw const Decaf448Pubkey,
+    context: ?[*]raw const u8,
+    context_len: usize,
+) callconv(.c) c_int {
+    return deriveKeyImpl(out, out_len, sk, peer_pk, context, context_len);
+}
+
+/// Overwrite `len` bytes starting at `ptr` with volatile zeros.
+pub unsafe export fn x448decaf_zeroize(ptr: ?*raw anyopaque, len: usize) callconv(.c) void {
+    const non_null = ptr orelse return;
+    if (len == 0) return;
+    const bytes: [*]raw u8 = @ptrCast(non_null);
+    decaf448.wipeRawBytes(bytes, len);
+}
+
+// ============================================================================
+// Unit Tests (Null Safety, Error Atomicity, In-Place Aliasing, Reference Vectors)
+// ============================================================================
+
+const testing = std.testing;
+
+test {
+    _ = x448;
+}
+
+test "C ABI: null-pointer checks, output-length validation, and error atomicity" {
+    unsafe {
+        var out: X448DecafSharedKey = .{ .bytes = @splat(0xA5) };
+        const out_ptr: *raw X448DecafSharedKey = @ptrCast(&out);
+        const out_raw: [*]raw u8 = @ptrCast(out_ptr);
+
+        const sk2: Decaf448Seckey = .{ .bytes = .{ 2, ..@splat(0) } };
+        const pk3: Decaf448Pubkey = .{ .bytes = try decaf448.derivePublicKey(.{ 3, ..@splat(0) }) };
+        const sk_ptr: *raw const Decaf448Seckey = @ptrCast(&sk2);
+        const pk_ptr: *raw const Decaf448Pubkey = @ptrCast(&pk3);
+
+        try testing.expectEqual(X448DECAF_ERR_NULL_PTR, x448decaf_exchange(null, sk_ptr, pk_ptr, null, 0));
+        try testing.expectEqual(X448DECAF_ERR_NULL_PTR, x448decaf_exchange(out_ptr, null, pk_ptr, null, 0));
+        try testing.expectEqual(X448DECAF_ERR_NULL_PTR, x448decaf_exchange(out_ptr, sk_ptr, null, null, 0));
+        try testing.expectEqual(X448DECAF_ERR_NULL_PTR, x448decaf_exchange(out_ptr, sk_ptr, pk_ptr, null, 4));
+        try testing.expectEqual(X448DECAF_ERR_INVALID_OUTPUT_LEN, x448decaf_derive_key(out_raw, 0, sk_ptr, pk_ptr, null, 0));
+
+        // Error atomicity: `out` remains untouched (`0xA5`).
+        const bad_sk: Decaf448Seckey = .{ .bytes = @splat(0) };
+        const bad_pk: Decaf448Pubkey = .{ .bytes = @splat(0) };
+        try testing.expectEqual(X448DECAF_ERR_INVALID_SECRET_KEY, x448decaf_exchange(out_ptr, @ptrCast(&bad_sk), pk_ptr, null, 0));
+        try testing.expectEqual(X448DECAF_ERR_INVALID_PUBLIC_KEY, x448decaf_exchange(out_ptr, sk_ptr, @ptrCast(&bad_pk), null, 0));
+        try testing.expectEqual(@as([32]u8, @splat(0xA5)), out.bytes);
+
+        // Valid vector 1 (`sk=2`, `pk=B[3]`, `ctx=""`):
+        try testing.expectEqual(X448DECAF_OK, x448decaf_exchange(out_ptr, sk_ptr, pk_ptr, null, 0));
+        const expected_v1 = x448.hexBytes(
+            32,
+            "a6774ed1479e7cefaa8b01d1e1c730916a3d7e75b05612c6d5b427473082c7d9",
+        );
+        try testing.expectEqual(expected_v1, out.bytes);
+
+        // In-place aliasing (`out` overlapping `sk`, `peer_pk`, and `context` in a single buffer):
+        const ctx_str = "x448decaf-test-context";
+        var arena: [200]u8 = .{
+            ..sk2.bytes,
+            ..pk3.bytes,
+            ..ctx_str.*,
+            ..@splat(0),
+        };
+        const arena_ptr: [*]raw u8 = @ptrCast(&arena);
+        try testing.expectEqual(
+            X448DECAF_OK,
+            x448decaf_derive_key(
+                arena_ptr,
+                64,
+                @ptrCast(arena_ptr),
+                @ptrCast(arena_ptr + 56),
+                arena_ptr + 112,
+                ctx_str.len,
+            ),
+        );
+        const expected_v2_64 = x448.hexBytes(
+            64,
+            "7efccbebd948ff03f808e6d9c54a4003d11637f560c4167085f7d739722a8657" ++
+                "78c18a849862ccd5b30fae890450449f5f202d4ffb4824343ab5e1f8993fad5e",
+        );
+        try testing.expectEqualSlices(u8, &expected_v2_64, arena[0..64]);
+
+        x448decaf_zeroize(@ptrCast(out_ptr), 32);
+        try testing.expectEqual(@as([32]u8, @splat(0)), out.bytes);
+    }
+}

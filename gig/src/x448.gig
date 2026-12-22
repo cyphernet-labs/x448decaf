@@ -1,0 +1,627 @@
+//! **X448-Decaf (`x448decaf-v1`)** — prime-order Elliptic Curve Diffie-Hellman
+//! key exchange built on RFC 9496 Decaf448 (`decaf448`) and SHAKE256 in memory-safe
+//! Gig 0.2, with `.wipe_on_drop` affine `SharedKey` ownership and cooperative
+//! stackful-coroutine (`std.Io`) execution.
+//!
+//! Protocol specification (`x448decaf-v1`):
+//! 1. Parse `sk` as a canonical scalar `x` in `[1, l - 1]`; reject `0` or `>= l`
+//!    with `error.InvalidSecretKey`.
+//! 2. Decode `peer_pk` as a canonical non-identity Decaf448 element `Q != I`;
+//!    reject invalid encodings or identity with `error.InvalidPublicKey`.
+//! 3. Obtain canonical local public key `pk_self = x * G` (derived on the fly, or
+//!    verified in constant time against cached `KeyPair.public_key`).
+//! 4. Compute constant-time shared point `S = x * Q`; reject `S == I` with
+//!    `error.IdentitySharedSecret`.
+//! 5. Order `(pk_lo, pk_hi)` lexicographically by unsigned byte comparison of the
+//!    56-byte canonical encodings so peers execute a single role-free exchange.
+//! 6. Squeeze `out_len` bytes (`out_len >= 1`) from SHAKE256 over the injective,
+//!    length-framed transcript:
+//!      `"x448decaf-v1" || S.encode() || pk_lo || pk_hi || u64_le(out_len) || u64_le(context.len) || context`
+//! 7. Secret stack temporaries (`SecretScalar`, `SharedPointBuf`, `TranscriptPrefix`,
+//!    and `SharedKey`) use Gig 0.2 `.wipe_on_drop` (`F11`) so their stack slots are
+//!    automatically volatile-zeroed on every return and error path.
+
+const std = @import("std");
+const decaf448 = @import("decaf448");
+const Scalar = decaf448.Scalar;
+const SecretScalar = decaf448.SecretScalar;
+const Element = decaf448.Element;
+const Shake256 = std.crypto.hash.sha3.Shake256;
+
+comptime {
+    std.debug.assert(@bitSizeOf(usize) <= 64);
+}
+
+/// Domain separation tag absorbed as the prefix of every `x448decaf-v1` transcript.
+pub const DOMAIN_TAG = "x448decaf-v1";
+
+/// Default derived shared key length in bytes (256 bits).
+pub const SHARED_KEY_LEN: usize = 32;
+
+/// Fixed transcript prefix byte length (`12 + 56 + 56 + 56 + 8 + 8 = 196` bytes).
+const TRANSCRIPT_PREFIX_LEN: usize = 196;
+
+pub const SecretKey = decaf448.SecretKey;
+pub const PublicKey = decaf448.PublicKey;
+pub const Tweak = decaf448.Tweak;
+pub const KeyPair = decaf448.KeyPair;
+pub const Keypair = decaf448.Keypair;
+pub const SecretKeyBytes = decaf448.SecretKeyBytes;
+pub const PublicKeyBytes = decaf448.PublicKeyBytes;
+pub const TweakBytes = decaf448.TweakBytes;
+pub const OrderedPublicKeys = decaf448.OrderedPublicKeys;
+pub const orderPublicKeys = decaf448.orderPublicKeys;
+
+/// Raw 32-byte derived symmetric shared key alias.
+pub const SharedKeyBytes = [SHARED_KEY_LEN]u8;
+
+/// Error set returned by `x448decaf-v1` key exchange and key derivation operations.
+pub const Error = error{
+    InvalidSecretKey,
+    InvalidPublicKey,
+    InvalidOutputLength,
+    IdentitySharedSecret,
+};
+
+/// Affine 32-byte derived symmetric shared key backed by `.wipe_on_drop` (`F11`),
+/// automatically volatile-zeroing its stack slot on scope exit and redacting
+/// formatting in logs (`SharedKey([REDACTED])`).
+pub const SharedKey = struct(.wipe_on_drop) {
+    pub const LEN: usize = SHARED_KEY_LEN;
+
+    bytes: [SHARED_KEY_LEN]u8,
+
+    /// Borrows the 32-byte derived key tied to `self`'s lexical region.
+    pub fn asBytes(self: &SharedKey) region(self) &[SHARED_KEY_LEN]u8 {
+        return &self.bytes;
+    }
+
+    /// Copies out the 32-byte derived key.
+    pub fn toBytes(self: &SharedKey) [SHARED_KEY_LEN]u8 {
+        return self.bytes;
+    }
+
+    /// Constant-time 32-byte equality comparison between two `SharedKey`s.
+    pub fn ctEql(self: &SharedKey, other: &SharedKey) bool {
+        const diff = for (acc: u32 = 0; 0..8) |i| acc | (readU32Le32(&self.bytes, i) ^ readU32Le32(&other.bytes, i));
+        const non_zero: u32 = (diff | (0 -% diff)) >> 31;
+        return @as(u1, @truncate(decaf448.ctBarrierU32(non_zero ^ 1))) != 0;
+    }
+
+    /// Consumes and immediately zeroes `self` before the enclosing scope ends.
+    pub fn zeroize(self: unique SharedKey) void {
+        _ = self;
+    }
+
+    /// Zero-size marker returned by `redacted()` for `std.fmt` (`{f}`).
+    pub const Redacted = struct {
+        pub fn format(self: Redacted, writer: &std.Io.Writer) std.Io.Writer.Error!void {
+            _ = self;
+            try writer.writeAll("SharedKey([REDACTED])");
+        }
+    };
+
+    /// Returns a copyable `Redacted` marker suitable for `std.fmt` (`{f}`).
+    pub fn redacted(self: &SharedKey) Redacted {
+        _ = self;
+        return .{};
+    }
+
+    /// Redacts shared key bytes when writing directly to a `Writer`.
+    pub fn format(self: &SharedKey, writer: &std.Io.Writer) std.Io.Writer.Error!void {
+        _ = self;
+        try writer.writeAll("SharedKey([REDACTED])");
+    }
+};
+
+// ============================================================================
+// Strong Affine & Stackful-Coroutine (`std.Io`) Exchange / KDF APIs
+// ============================================================================
+
+/// Performs a symmetric `x448decaf-v1` key exchange and returns an affine
+/// `unique SharedKey` (`32` bytes).
+pub fn exchange(
+    sk: &SecretKey,
+    peer_pk: PublicKey,
+    context: []u8,
+) Error!unique SharedKey {
+    return .{ .bytes = try deriveKeyFixed(SHARED_KEY_LEN, sk, peer_pk, context) };
+}
+
+/// Cooperative stackful-coroutine `x448decaf-v1` key exchange that computes
+/// `pk_self = x * G` and `S = x * Q` concurrently inside `scope(io)` via `spawn`/`join`.
+pub fn exchangeIo(
+    sk: &SecretKey,
+    peer_pk: PublicKey,
+    context: []u8,
+    io: std.Io,
+) (Error || std.Io.Cancelable)!unique SharedKey {
+    return .{ .bytes = try deriveKeyFixedIo(SHARED_KEY_LEN, sk, peer_pk, context, io) };
+}
+
+/// Performs a symmetric `x448decaf-v1` key exchange using a `KeyPair`, verifying
+/// `kp.public_key == kp.secret_key * G` in constant time.
+pub fn exchangeKeyPair(
+    kp: &KeyPair,
+    peer_pk: PublicKey,
+    context: []u8,
+) Error!unique SharedKey {
+    return .{ .bytes = try deriveKeyPairFixed(SHARED_KEY_LEN, kp, peer_pk, context) };
+}
+
+/// Cooperative stackful-coroutine `KeyPair` exchange yielding via `std.Io`.
+pub fn exchangeKeyPairIo(
+    kp: &KeyPair,
+    peer_pk: PublicKey,
+    context: []u8,
+    io: std.Io,
+) (Error || std.Io.Cancelable)!unique SharedKey {
+    return .{ .bytes = try deriveKeyPairFixedIo(SHARED_KEY_LEN, kp, peer_pk, context, io) };
+}
+
+/// Derives a `comptime`-known `N`-byte (`N >= 1`) key via `x448decaf-v1`.
+pub fn deriveKeyFixed(
+    comptime N: usize,
+    sk: &SecretKey,
+    peer_pk: PublicKey,
+    context: []u8,
+) Error![N]u8 {
+    if (N == 0) return error.InvalidOutputLength;
+    const x = sk.toSecretScalar();
+    const peer_elem = peer_pk.toElement();
+    const pk_self = Element.scalarMulBaseSecret(&x).encode();
+    const shared_elem = peer_elem.scalarMulSecret(&x);
+    return finishFixed(N, shared_elem, pk_self, peer_pk.toBytes(), context);
+}
+
+/// Cooperative stackful-coroutine fixed-length KDF running `x * G` and `x * Q`
+/// concurrently inside `scope(io)`.
+pub fn deriveKeyFixedIo(
+    comptime N: usize,
+    sk: &SecretKey,
+    peer_pk: PublicKey,
+    context: []u8,
+    io: std.Io,
+) (Error || std.Io.Cancelable)![N]u8 {
+    if (N == 0) return error.InvalidOutputLength;
+    try io.checkCancel();
+    const peer_elem = peer_pk.toElement();
+    const x_scalar = freeze(sk.toSecretScalar());
+    const pk_self_elem, const shared_elem = scope(io) dh: {
+        break :dh try join .{
+            spawn scalarMulBaseFrozen(x_scalar, io),
+            spawn scalarMulPointFrozen(peer_elem, x_scalar, io),
+        };
+    };
+    return finishFixed(N, shared_elem, pk_self_elem.encode(), peer_pk.toBytes(), context);
+}
+
+/// Derives a `comptime`-known `N`-byte (`N >= 1`) key from a `KeyPair`.
+pub fn deriveKeyPairFixed(
+    comptime N: usize,
+    kp: &KeyPair,
+    peer_pk: PublicKey,
+    context: []u8,
+) Error![N]u8 {
+    if (N == 0) return error.InvalidOutputLength;
+    kp.validate() catch |err| return switch (err) {
+        error.InvalidSecretKey => error.InvalidSecretKey,
+        error.InvalidPublicKey => error.InvalidPublicKey,
+    };
+    const x = kp.secretKey().toSecretScalar();
+    const shared_elem = peer_pk.toElement().scalarMulSecret(&x);
+    return finishFixed(N, shared_elem, kp.publicKey().toBytes(), peer_pk.toBytes(), context);
+}
+
+/// Cooperative stackful-coroutine `KeyPair` fixed-length KDF yielding via `std.Io`.
+pub fn deriveKeyPairFixedIo(
+    comptime N: usize,
+    kp: &KeyPair,
+    peer_pk: PublicKey,
+    context: []u8,
+    io: std.Io,
+) (Error || std.Io.Cancelable)![N]u8 {
+    if (N == 0) return error.InvalidOutputLength;
+    try io.checkCancel();
+    kp.validate() catch |err| return switch (err) {
+        error.InvalidSecretKey => error.InvalidSecretKey,
+        error.InvalidPublicKey => error.InvalidPublicKey,
+    };
+    const x = kp.secretKey().toSecretScalar();
+    const shared_elem = try peer_pk.toElement().scalarMulSecretIo(&x, io);
+    return finishFixed(N, shared_elem, kp.publicKey().toBytes(), peer_pk.toBytes(), context);
+}
+
+/// Derives an arbitrary runtime `out_len`-byte (`out_len >= 1`) key into an affine
+/// `unique std.mem.OwnedSlice(u8)`.
+pub fn deriveKeyAlloc(
+    alloc: std.mem.Allocator,
+    sk: &SecretKey,
+    peer_pk: PublicKey,
+    out_len: usize,
+    context: []u8,
+) (Error || error{OutOfMemory})!unique std.mem.OwnedSlice(u8) {
+    if (out_len == 0) return error.InvalidOutputLength;
+    const out = try alloc.alloc(u8, out_len, 0);
+    const sk_bytes = sk.toBytes();
+    const pk_bytes = peer_pk.toBytes();
+    unsafe(deriveKeyRaw(out.ptr, out_len, &sk_bytes, &pk_bytes, context)) catch |err| {
+        alloc.free(u8, move out);
+        return err;
+    };
+    return move out;
+}
+
+/// Derives an arbitrary runtime `out_len`-byte (`out_len >= 1`) key into a lexical `region`.
+pub fn deriveKeyRegion(
+    r: std.lang.Region,
+    alloc: std.mem.Allocator,
+    sk: &SecretKey,
+    peer_pk: PublicKey,
+    out_len: usize,
+    context: []u8,
+) region(r) (Error || error{OutOfMemory})![]u8 {
+    const owned = try deriveKeyAlloc(alloc, sk, peer_pk, out_len, context);
+    defer alloc.free(u8, move owned);
+    return r.dupe(u8, owned.asSlice());
+}
+
+// ============================================================================
+// Raw 56-Byte Key APIs & Zero-Alloc Streaming SHAKE256 Core
+// ============================================================================
+
+/// Performs a symmetric `x448decaf-v1` key exchange on raw 56-byte keys and
+/// returns a 32-byte `SharedKeyBytes`.
+pub fn exchangeBytes(
+    sk: SecretKeyBytes,
+    peer_pk: PublicKeyBytes,
+    context: []u8,
+) Error!SharedKeyBytes {
+    return deriveKeyBytesFixed(SHARED_KEY_LEN, sk, peer_pk, context);
+}
+
+/// Derives `N` bytes (`N >= 1`) on raw 56-byte keys.
+pub fn deriveKeyBytesFixed(
+    comptime N: usize,
+    sk: SecretKeyBytes,
+    peer_pk: PublicKeyBytes,
+    context: []u8,
+) Error![N]u8 {
+    if (N == 0) return error.InvalidOutputLength;
+    const parsed_sk = SecretKey.fromBytes(sk) catch return error.InvalidSecretKey;
+    const parsed_pk = PublicKey.fromBytes(peer_pk) catch return error.InvalidPublicKey;
+    return deriveKeyFixed(N, &parsed_sk, parsed_pk, context);
+}
+
+/// Zero-allocation streaming `x448decaf-v1` KDF writing `out_len` bytes directly
+/// to `out[0..out_len]` after validating all inputs and absorbing the full transcript.
+///
+/// Safe when `out` aliases `sk`, `peer_pk`, and/or `context`; leaves `out` untouched on error.
+///
+/// SAFETY: Caller guarantees `out[0..out_len]` is valid writable memory.
+pub unsafe fn deriveKeyRaw(
+    out: [*]raw u8,
+    out_len: usize,
+    sk: &[56]u8,
+    peer_pk: &[56]u8,
+    context: []u8,
+) Error!void {
+    if (out_len == 0) return error.InvalidOutputLength;
+    const x = SecretScalar.fromBytesCanonical(sk.*) catch return error.InvalidSecretKey;
+    if (x.isZero()) return error.InvalidSecretKey;
+
+    const peer_elem = Element.decode(peer_pk.*) catch return error.InvalidPublicKey;
+    if (peer_elem.isIdentity()) return error.InvalidPublicKey;
+
+    const pk_self = Element.scalarMulBaseSecret(&x).encode();
+    const shared_elem = peer_elem.scalarMulSecret(&x);
+    const s_buf: SharedPointBuf = .{ .bytes = shared_elem.encode() };
+    if (decaf448.ctIsZero56Bit(&s_buf.bytes) != 0) return error.IdentitySharedSecret;
+
+    var shake = absorbTranscript(&s_buf.bytes, pk_self, peer_pk.*, out_len, context);
+    var written: usize = 0;
+    while (written + 64 <= out_len) : (written += 64) {
+        const next_shake, const block = (move shake).squeeze(64);
+        shake = move next_shake;
+        const block_wipe: WipeBlock64 = .{ .bytes = block };
+        for (0..64) |i| {
+            out[written + i] = block_wipe.bytes[i];
+        }
+    }
+    const rem = out_len - written;
+    if (rem > 0) {
+        _, const rem_block = (move shake).squeeze(64);
+        const rem_wipe: WipeBlock64 = .{ .bytes = rem_block };
+        for (0..rem) |i| {
+            out[written + i] = rem_wipe.bytes[i];
+        }
+    } else {
+        _ = (move shake).final(0);
+    }
+}
+
+// ============================================================================
+// Internal `.wipe_on_drop` Buffers & SHAKE256 Framing Helpers
+// ============================================================================
+
+const SharedPointBuf = struct(.wipe_on_drop) {
+    bytes: [56]u8,
+};
+
+const TranscriptPrefix = struct(.wipe_on_drop) {
+    bytes: [TRANSCRIPT_PREFIX_LEN]u8,
+};
+
+const WipeBlock64 = struct(.wipe_on_drop) {
+    bytes: [64]u8,
+};
+
+fn scalarMulBaseFrozen(s: frozen SecretScalar, io: std.Io) std.Io.Cancelable!Element {
+    return Element.scalarMulBaseIo(s.asScalar(), io);
+}
+
+fn scalarMulPointFrozen(point: Element, s: frozen SecretScalar, io: std.Io) std.Io.Cancelable!Element {
+    return point.scalarMulIo(s.asScalar(), io);
+}
+
+inline fn u64LeBytes(v: u64) [8]u8 {
+    return for (0..8) |i| @as(u8, @truncate(v >> @intCast(i * 8)));
+}
+
+inline fn readU32Le32(bytes: &[32]u8, idx: usize) u32 {
+    const b = idx * 4;
+    return @as(u32, bytes[b + 0]) |
+        (@as(u32, bytes[b + 1]) << 8) |
+        (@as(u32, bytes[b + 2]) << 16) |
+        (@as(u32, bytes[b + 3]) << 24);
+}
+
+fn absorbTranscript(
+    s_bytes: &[56]u8,
+    pk_self: [56]u8,
+    peer_pk: [56]u8,
+    out_len: usize,
+    context: []u8,
+) unique Shake256 {
+    const ordered = orderPublicKeys(pk_self, peer_pk);
+    const out_len_le = u64LeBytes(@intCast(out_len));
+    const ctx_len_le = u64LeBytes(@intCast(context.len));
+
+    const prefix: TranscriptPrefix = .{
+        .bytes = .{
+            ..DOMAIN_TAG.*,
+            ..s_bytes.*,
+            ..ordered.lo,
+            ..ordered.hi,
+            ..out_len_le,
+            ..ctx_len_le,
+        },
+    };
+
+    var shake = Shake256.init(.{}).update(&prefix.bytes);
+    if (context.len > 0) {
+        shake = (move shake).update(context);
+    }
+    return move shake;
+}
+
+fn finishFixed(
+    comptime N: usize,
+    shared_elem: Element,
+    pk_self: [56]u8,
+    peer_pk: [56]u8,
+    context: []u8,
+) Error![N]u8 {
+    const s_buf: SharedPointBuf = .{ .bytes = shared_elem.encode() };
+    if (decaf448.ctIsZero56Bit(&s_buf.bytes) != 0) return error.IdentitySharedSecret;
+    const shake = absorbTranscript(&s_buf.bytes, pk_self, peer_pk, N, context);
+    return (move shake).final(N);
+}
+
+// ============================================================================
+// Unit Tests & Independently Anchored Reference Vectors
+// ============================================================================
+
+const testing = std.testing;
+
+fn hexNibble(ch: u8) u4 {
+    return switch (ch) {
+        '0'...'9' => @intCast(ch - '0'),
+        'a'...'f' => @intCast(ch - 'a' + 10),
+        'A'...'F' => @intCast(ch - 'A' + 10),
+        else => unreachable,
+    };
+}
+
+pub fn hexBytes(comptime len: usize, comptime hex: []u8) [len]u8 {
+    return comptime blk: {
+        @setEvalBranchQuota(50_000);
+        var out: [len]u8 = @splat(0);
+        var out_idx: usize = 0;
+        var hi_nibble: ?u4 = null;
+        for (hex) |ch| {
+            if (ch == ' ' or ch == '\n' or ch == '\r' or ch == '\t') continue;
+            const nibble = hexNibble(ch);
+            if (hi_nibble) |hi| {
+                out[out_idx] = (@as(u8, hi) << 4) | @as(u8, nibble);
+                out_idx += 1;
+                hi_nibble = null;
+            } else {
+                hi_nibble = nibble;
+            }
+        }
+        std.debug.assert(hi_nibble == null and out_idx == len);
+        break :blk out;
+    };
+}
+
+fn scalarFromU8(v: u8) [56]u8 {
+    return .{ v, ..@splat(0) };
+}
+
+fn deterministicSeed(mul_step: usize, add_bias: usize) [112]u8 {
+    return for (0..112) |i| @as(u8, @truncate(i * mul_step + add_bias));
+}
+
+const rfc9496_b2 = hexBytes(
+    56,
+    "c898eb4f87f97c564c6fd61fc7e49689314a1f818ec85eeb3bd5514a" ++
+        "c816d38778f69ef347a89fca817e66defdedce178c7cc709b2116e75",
+);
+const rfc9496_b3 = hexBytes(
+    56,
+    "a0c09bf2ba7208fda0f4bfe3d0f5b29a543012306d43831b5adc6fe7" ++
+        "f8596fa308763db15468323b11cf6e4aeb8c18fe44678f44545a69bc",
+);
+const rfc9496_b5 = hexBytes(
+    56,
+    "1c5bbecf4741dfaae79db72dface00eaaac502c2060934b6eaaeca6a" ++
+        "20bd3da9e0be8777f7d02033d1b15884232281a41fc7f80eed04af5e",
+);
+const rfc9496_b6 = hexBytes(
+    56,
+    "86ff0182d40f7f9edb7862515821bd67bfd6165a3c44de95d7df79b8" ++
+        "779ccf6460e3c68b70c16aaa280f2d7b3f22d745b97a89906cfc476c",
+);
+
+test "independently anchored x448decaf-v1 reference vectors (RFC 9496 B.1 + Python SHAKE256)" {
+    // Vector 1: sk_A = 2 (pk = B[2]), sk_B = 3 (pk = B[3]), S = B[6], ctx = "", out_len = 32.
+    const expected_v1 = hexBytes(
+        32,
+        "a6774ed1479e7cefaa8b01d1e1c730916a3d7e75b05612c6d5b427473082c7d9",
+    );
+    const v1_ab = try exchangeBytes(scalarFromU8(2), rfc9496_b3, "");
+    const v1_ba = try exchangeBytes(scalarFromU8(3), rfc9496_b2, "");
+    try testing.expectEqual(expected_v1, v1_ab);
+    try testing.expectEqual(expected_v1, v1_ba);
+    try testing.expect(!std.mem.eql(u8, &v1_ab, rfc9496_b6[0..32]));
+
+    // Vector 2: sk_A = 2, sk_B = 3, ctx = "x448decaf-test-context", out_len = 64 & 32.
+    const expected_v2_64 = hexBytes(
+        64,
+        "7efccbebd948ff03f808e6d9c54a4003d11637f560c4167085f7d739722a8657" ++
+            "78c18a849862ccd5b30fae890450449f5f202d4ffb4824343ab5e1f8993fad5e",
+    );
+    const expected_v2_32 = hexBytes(
+        32,
+        "18d4f20d0e9c4a1f801c8280f2d5813052dbdee19df7e0aee79d4bac193754f7",
+    );
+    const out64_ab = try deriveKeyBytesFixed(64, scalarFromU8(2), rfc9496_b3, "x448decaf-test-context");
+    const out64_ba = try deriveKeyBytesFixed(64, scalarFromU8(3), rfc9496_b2, "x448decaf-test-context");
+    try testing.expectEqual(expected_v2_64, out64_ab);
+    try testing.expectEqual(expected_v2_64, out64_ba);
+
+    const v2_32 = try exchangeBytes(scalarFromU8(2), rfc9496_b3, "x448decaf-test-context");
+    try testing.expectEqual(expected_v2_32, v2_32);
+    try testing.expect(!std.mem.eql(u8, &v2_32, out64_ab[0..32]));
+
+    // Vector 3 (Self-DH): sk_A = sk_B = 3 (pk_lo == pk_hi == B[3]), S = B[9], ctx = "self-dh", out_len = 32.
+    const expected_v3 = hexBytes(
+        32,
+        "b7a985ecdc4ef8d1225c4a949ce6a64c66654e8af0805565707742e4d68e8a3f",
+    );
+    const v3 = try exchangeBytes(scalarFromU8(3), rfc9496_b3, "self-dh");
+    try testing.expectEqual(expected_v3, v3);
+
+    // Vector 4 (Multi-block absorb & squeeze > 136B SHAKE256 rate):
+    // sk_A = 3, sk_B = 5, S = B[15], ctx = 200 bytes, out_len = 150.
+    const ctx4: [200]u8 = for (0..200) |i| @as(u8, @truncate(i * 37 + 11));
+    const expected_v4 = hexBytes(
+        150,
+        "3917542658617210e5454ba3775dbb5e0a1a69564fd739bde046d317dd21448b" ++
+            "bdd714e2718cc35290ed518c67c4ea5f884bafa47415ccebe8caf9fa1b015795" ++
+            "2987d6133c285a9c40be1f8fa07de2ba77313eb90449a1e013ddacf77662aefa" ++
+            "8625a77d67875c1ef151ed263fd565022d95952fd1d2b89c84231b2f8f6d434b" ++
+            "57f8002482b168893bf842e19502dfa415135e472229",
+    );
+    const out150_ab = try deriveKeyBytesFixed(150, scalarFromU8(3), rfc9496_b5, &ctx4);
+    const out150_ba = try deriveKeyBytesFixed(150, scalarFromU8(5), rfc9496_b3, &ctx4);
+    try testing.expectEqual(expected_v4, out150_ab);
+    try testing.expectEqual(expected_v4, out150_ba);
+
+    // Also verify streaming `deriveKeyAlloc` & `deriveKeyRegion` match `expected_v4` byte-for-byte.
+    const sk3 = try SecretKey.fromBytes(scalarFromU8(3));
+    const pk5 = try PublicKey.fromBytes(rfc9496_b5);
+    const alloc = std.heap.page_allocator;
+    region kdf_reg {
+        const reg_150 = try deriveKeyRegion(kdf_reg, alloc, &sk3, pk5, 150, &ctx4);
+        try testing.expectEqualSlices(u8, &expected_v4, reg_150);
+    }
+
+    // Output-length boundary vectors: 1 byte, 136 bytes (exact rate), 137 bytes (rate + 1).
+    const out1 = try deriveKeyBytesFixed(1, scalarFromU8(2), rfc9496_b3, "");
+    try testing.expectEqual(@as(u8, 0x74), out1[0]);
+
+    const expected_136 = hexBytes(
+        136,
+        "3559f1ed7e6e0c7fcfea0399dee4102cfbabfa19eb4dfb43cec007d44fdbc9dd" ++
+            "cab6d5c8ac8494961b56ba85aafd55af1508fa3d959fbe97f37c089e6047b592" ++
+            "2cd83e9a4bc649d65462d45497c6fc8a7819568852c3c114beb03a9c44a02fe2" ++
+            "326b4ef4d43836eee7c30433a2e642b3b29396009962e08ce6a23e15c4c1f005" ++
+            "ad8cfcd338ecb279",
+    );
+    const expected_137 = hexBytes(
+        137,
+        "00c4dc82d039e73996bfdc17629a6d893871243b0f10eaddd5cb8b78f37c765c" ++
+            "653b372607b73093da61aedf72582424496b89cac2152019a0c51e3d748d8647" ++
+            "cdc4a7dc883acae0bd23e95f4a3cdbc01e5743fe557e0c9326cecaefb723c5c4a" ++
+            "f9dcce51a04d957297500564367caeb9b2061da4d9dd82566d5a30a76dd8a2d1" ++
+            "88bd86f408247857c",
+    );
+    const out136 = try deriveKeyBytesFixed(136, scalarFromU8(2), rfc9496_b3, "");
+    const out137 = try deriveKeyBytesFixed(137, scalarFromU8(2), rfc9496_b3, "");
+    try testing.expectEqual(expected_136, out136);
+    try testing.expectEqual(expected_137, out137);
+    try testing.expect(!std.mem.eql(u8, &out136, out137[0..136]));
+}
+
+test "affine SharedKey, KeyPair, homomorphic tweaking, .wipe_on_drop, and concurrent exchangeIo" {
+    const alice = try KeyPair.fromSeedWide(deterministicSeed(43, 19));
+    const bob = try KeyPair.fromSeedWide(deterministicSeed(71, 103));
+
+    const k_ab = try exchange(alice.secretKey(), bob.publicKey(), "p2p-session");
+    const k_ba = try exchangeKeyPair(&bob, alice.publicKey(), "p2p-session");
+    try testing.expect(k_ab.ctEql(&k_ba));
+
+    const fmt_buf, const fmt_len = try std.fmt.bufPrint(64, "{f}", .{k_ab.redacted()});
+    try testing.expectEqualStrings("SharedKey([REDACTED])", fmt_buf[0..fmt_len]);
+
+    // Homomorphic additive key tweaking commutes with ECDH.
+    const tweak = Tweak.fromBytesWide(deterministicSeed(17, 5));
+    const alice_tweaked = try alice.tweakAdd(&tweak);
+    const alice_pk_tweaked = try alice.publicKey().tweakAdd(&tweak);
+    const tw_ab = try exchangeKeyPair(&alice_tweaked, bob.publicKey(), "tweaked-ecdh");
+    const tw_ba = try exchangeKeyPair(&bob, alice_pk_tweaked, "tweaked-ecdh");
+    try testing.expect(tw_ab.ctEql(&tw_ba));
+
+    // Verify `.wipe_on_drop` volatile-zeros SharedKey stack slot on drop.
+    const slot_addr: usize = blk: {
+        const transient = try exchange(alice.secretKey(), bob.publicKey(), "wipe-check");
+        break :blk unsafe(@intFromPtr(@as(*raw const SharedKey, @ptrCast(&transient))));
+    };
+    const wiped_or = unsafe blk: {
+        const p: *raw const volatile [32]u8 = @ptrFromInt(slot_addr);
+        break :blk for (acc: u8 = 0; p.*) |b| acc | b;
+    };
+    try testing.expectEqual(@as(u8, 0), wiped_or);
+
+    // Invalid inputs rejected cleanly.
+    try testing.expectError(error.InvalidSecretKey, exchangeBytes(@splat(0), rfc9496_b3, ""));
+    try testing.expectError(error.InvalidPublicKey, exchangeBytes(scalarFromU8(2), @splat(0), ""));
+    try testing.expectError(error.InvalidPublicKey, exchangeBytes(scalarFromU8(2), @splat(0xFF), ""));
+
+    // Concurrent `exchangeIo` over cooperative stackful `FiberBackend` and `Io.Threaded`.
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        const fb = std.Io.FiberBackend.init();
+        defer fb.deinit();
+        const k_io = try exchangeIo(alice.secretKey(), bob.publicKey(), "p2p-session", fb.io());
+        try testing.expect(k_io.ctEql(&k_ab));
+        try testing.expect(fb.yieldCount() >= 6);
+
+        const th = std.Io.Threaded.init();
+        defer th.deinit();
+        const k_th = try exchangeIo(alice.secretKey(), bob.publicKey(), "p2p-session", th.io());
+        try testing.expect(k_th.ctEql(&k_ab));
+    }
+}

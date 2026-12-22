@@ -1,0 +1,108 @@
+//! Pure-Gig 0.2 implementation of **X448-Decaf (`x448decaf-v1`)** — a prime-order,
+//! cofactor-free Elliptic Curve Diffie-Hellman key exchange library built on
+//! RFC 9496 Decaf448 (`decaf448`) and SHAKE256.
+//!
+//! Design properties:
+//! - **Compile-time memory & secret safety:** Reuses `decaf448`'s `.wipe_on_drop`
+//!   affine `SecretKey`, `Tweak`, and `KeyPair` types and returns derived keys as
+//!   affine `unique SharedKey` (`struct(.wipe_on_drop)`) with redacted formatting.
+//! - **Structured concurrency & stackful coroutines (zero `async` coloring):**
+//!   `exchangeIo` runs `pk_self = x * G` and `S = x * Q` concurrently in `scope(io)`
+//!   via `spawn`/`join`, while `concurrent.exchangeBatchFixed` and
+//!   `concurrent.exchangeBatchRegion` fan out peer exchanges across stackful fibers
+//!   (`std.Io.FiberBackend`) or OS threads (`std.Io.Threaded`).
+//! - **Zero C symbol exports:** Safe to import alongside `libdecaf448.a` and
+//!   `libx448decaf.a` without symbol collisions.
+
+const std = @import("std");
+const x448 = @import("x448.gig");
+
+/// Underlying RFC 9496 Decaf448 module (`decaf448`).
+pub const decaf448 = @import("decaf448");
+
+/// Structured concurrency (`scope`, `spawn`, `join`) batch key-exchange helpers.
+pub const concurrent = @import("concurrent.gig");
+
+pub const DOMAIN_TAG = x448.DOMAIN_TAG;
+pub const SHARED_KEY_LEN = x448.SHARED_KEY_LEN;
+
+pub const SecretKey = x448.SecretKey;
+pub const PublicKey = x448.PublicKey;
+pub const Tweak = x448.Tweak;
+pub const KeyPair = x448.KeyPair;
+pub const Keypair = x448.Keypair;
+pub const SecretKeyBytes = x448.SecretKeyBytes;
+pub const PublicKeyBytes = x448.PublicKeyBytes;
+pub const TweakBytes = x448.TweakBytes;
+pub const OrderedPublicKeys = x448.OrderedPublicKeys;
+pub const SharedKeyBytes = x448.SharedKeyBytes;
+pub const SharedKey = x448.SharedKey;
+pub const Error = x448.Error;
+
+pub const orderPublicKeys = x448.orderPublicKeys;
+pub const exchange = x448.exchange;
+pub const exchangeIo = x448.exchangeIo;
+pub const exchangeKeyPair = x448.exchangeKeyPair;
+pub const exchangeKeyPairIo = x448.exchangeKeyPairIo;
+pub const deriveKeyFixed = x448.deriveKeyFixed;
+pub const deriveKeyFixedIo = x448.deriveKeyFixedIo;
+pub const deriveKeyPairFixed = x448.deriveKeyPairFixed;
+pub const deriveKeyPairFixedIo = x448.deriveKeyPairFixedIo;
+pub const deriveKeyAlloc = x448.deriveKeyAlloc;
+pub const deriveKeyRegion = x448.deriveKeyRegion;
+pub const exchangeBytes = x448.exchangeBytes;
+pub const deriveKeyBytesFixed = x448.deriveKeyBytesFixed;
+pub const deriveKeyRaw = x448.deriveKeyRaw;
+
+pub const exchangeBatchFixed = concurrent.exchangeBatchFixed;
+pub const exchangeKeyPairBatchFixed = concurrent.exchangeKeyPairBatchFixed;
+pub const exchangeBatchAlloc = concurrent.exchangeBatchAlloc;
+pub const exchangeBatchRegion = concurrent.exchangeBatchRegion;
+
+test {
+    _ = x448;
+    _ = concurrent;
+}
+
+test "end-to-end root API: shared decaf448 types, key exchange, additive tweaking, and stackful Io" {
+    const testing = std.testing;
+
+    comptime {
+        std.debug.assert(SecretKey == decaf448.SecretKey);
+        std.debug.assert(PublicKey == decaf448.PublicKey);
+        std.debug.assert(Tweak == decaf448.Tweak);
+        std.debug.assert(KeyPair == decaf448.KeyPair);
+        std.debug.assert(@sizeOf(SharedKeyBytes) == SHARED_KEY_LEN);
+        std.debug.assert(std.mem.eql(u8, DOMAIN_TAG, "x448decaf-v1"));
+    }
+
+    const seed_a: [112]u8 = for (0..112) |i| @as(u8, @truncate(i * 53 + 17));
+    const seed_b: [112]u8 = for (0..112) |i| @as(u8, @truncate(i * 97 + 41));
+
+    const alice = try KeyPair.fromSeedWide(seed_a);
+    const bob = try KeyPair.fromSeedWide(seed_b);
+
+    const k_ab = try exchange(alice.secretKey(), bob.publicKey(), "root-e2e");
+    const k_ba = try exchange(bob.secretKey(), alice.publicKey(), "root-e2e");
+    try testing.expect(k_ab.ctEql(&k_ba));
+
+    const kp_ab = try exchangeKeyPair(&alice, bob.publicKey(), "root-e2e");
+    const kp_ba = try exchangeKeyPair(&bob, alice.publicKey(), "root-e2e");
+    try testing.expect(k_ab.ctEql(&kp_ab));
+    try testing.expect(k_ab.ctEql(&kp_ba));
+
+    const ext_ab = try deriveKeyFixed(96, alice.secretKey(), bob.publicKey(), "root-e2e-96");
+    const ext_ba = try deriveKeyPairFixed(96, &bob, alice.publicKey(), "root-e2e-96");
+    try testing.expectEqual(ext_ab, ext_ba);
+
+    // Interoperate directly with decaf448 additive key tweaking.
+    const tweak_bytes: [56]u8 = .{ ..(for (0..55) |i| @as(u8, @truncate(i * 23 + 11))), 0x1F };
+    const tweak = try Tweak.fromBytes(tweak_bytes);
+    const alice_tweaked = try alice.tweakAdd(&tweak);
+    const alice_pk_tweaked = try alice.publicKey().tweakAdd(&tweak);
+    try testing.expect(alice_tweaked.publicKey().ctEql(alice_pk_tweaked));
+
+    const tw_ab = try exchangeKeyPair(&alice_tweaked, bob.publicKey(), "root-tweaked");
+    const tw_ba = try exchangeKeyPair(&bob, alice_pk_tweaked, "root-tweaked");
+    try testing.expect(tw_ab.ctEql(&tw_ba));
+}

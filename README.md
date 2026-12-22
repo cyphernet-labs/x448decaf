@@ -436,6 +436,17 @@ console.assert(sharedAB.equals(sharedBA));
 (cd js && npm test && npm pack --dry-run)
 ```
 
+### Gig Package (`gig/` — Memory-Safe Gig 0.2 + Stackful Coroutines)
+
+The [`gig/`](gig/README.md) directory provides a complete standalone **[Gig 0.2](https://gig-lang.org)** ([`UBIDECO/gig`](https://github.com/UBIDECO/gig)) implementation of `x448decaf-v1` built on `decaf448/gig`, featuring zero `&mut`, affine `.wipe_on_drop` `SharedKey` / `SecretKey` / `KeyPair` handles, `freeze` deep immutability, lexical `region` arenas, and structured concurrency (`scope`, `spawn`, aggregate `join`) over cooperative stackful coroutines (`std.Io.FiberBackend`) or OS threads (`std.Io.Threaded`):
+
+```gig
+const alice = try x448decaf.KeyPair.fromSeedWide(seed_a);
+const shared = try x448decaf.exchangeIo(alice.secretKey(), bob_pk, "session-v1", io);
+```
+
+See [`gig/README.md`](gig/README.md) and [`gig/examples/concurrent_ecdh.gig`](gig/examples/concurrent_ecdh.gig) for build and test commands.
+
 See [`docs/publishing.md`](docs/publishing.md) for the complete multi-language pre-release verification matrix and zero-Zig publishing instructions.
 
 ---
